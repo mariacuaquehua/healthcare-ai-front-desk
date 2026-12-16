@@ -252,25 +252,40 @@ the top of the file). The VPC Service Controls perimeter from ADR-021 is
 **proposed only**: `infra/vpc_sc.tf` is not in this repository, and it
 would need a Google Cloud organization.
 
-## 7. CI is built; CD is not
+## 7. CI and CD
 
 `.github/workflows/ci.yml` runs on every push and every pull request to
 `main`: `pytest`, the Launch Gate (`eval/run_evals.py --llm-judge fake`,
 exit 1 on NO-GO) and `terraform fmt -check` + `validate`. It needs no cloud
-credentials and no secrets — every backend runs on its Fake — so it was
-built before remote state and Workload Identity Federation, which only CD
-needs.
+credentials and no secrets — every backend runs on its Fake. **Verified on
+GitHub (2026-12-16):** green on the first push.
+
+`.github/workflows/deploy.yml` (ADR-039) runs after CI succeeds for a push
+to `main`: it builds the image tagged with the commit SHA, pushes it to
+Artifact Registry and deploys the Cloud Run service and the ingest job,
+authenticated with Workload Identity Federation (`infra/wif.tf`, no keys,
+only this repository on `main`). Terraform state is remote in GCS
+(ADR-037). **Not run yet:** the pool, provider and deployer exist only after
+`enable_cd = true` + `apply` and the GitHub secrets (infra/README.md, "CD
+from GitHub Actions").
 
 Still missing:
 
 - **The gate does not block merges by itself.** `main` needs a branch
   protection rule (or ruleset) that requires both CI jobs; that is a GitHub
-  setting, not a file in this repository.
-- **CD.** Images are still built with `gcloud builds submit` and rolled out
-  by hand. Order: remote GCS Terraform state (done, ADR-037: `backend "gcs"` in
-  `infra/versions.tf`, bucket made once by hand — `infra/README.md`) →
-  Workload Identity Federation for GitHub Actions → CD (image tagged with
-  the commit SHA, then deploy).
+  setting, not a file in this repository. Without it, a direct push to
+  `main` still only deploys if CI passes, but nothing stops the push.
+- **CD deploys the image only.** Terraform (infrastructure, IAM, env vars)
+  is still planned and applied by a person (RUNBOOK §3.3), by design: the
+  deployer cannot change IAM. A change that needs both (a new env var the
+  new code reads) must be applied BEFORE pushing the code.
+- **No smoke test after the deploy.** The workflow trusts Cloud Run's
+  rollout (a revision that fails its startup probe is not served); it does
+  not call `/agents/turn`, because the service is private and the deployer
+  has no invoker role. Rollback is a manual `gcloud run services
+  update-traffic` to the previous revision.
+- **No approval step.** Every green push to `main` goes live; a GitHub
+  environment with required reviewers would add one.
 - **The real-model eval path** (`--llm-judge vertex`) never runs in CI; it
   needs GCP credentials and costs money, so it belongs in a manual or
   scheduled workflow.

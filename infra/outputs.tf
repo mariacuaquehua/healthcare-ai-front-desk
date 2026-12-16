@@ -33,6 +33,16 @@ output "ingest_job_name" {
   value       = google_cloud_run_v2_job.ingest.name
 }
 
+output "cd_workload_identity_provider" {
+  description = "ADR-039: value for the GitHub secret WIF_PROVIDER (null while enable_cd = false)."
+  value       = var.enable_cd ? google_iam_workload_identity_pool_provider.github[0].name : null
+}
+
+output "cd_deployer_service_account" {
+  description = "ADR-039: value for the GitHub secret DEPLOY_SERVICE_ACCOUNT (null while enable_cd = false)."
+  value       = var.enable_cd ? google_service_account.deployer[0].email : null
+}
+
 output "ingest_scheduler_name" {
   description = "Cloud Scheduler job that runs the ingest job weekly (ADR-035)."
   value       = google_cloud_scheduler_job.ingest_weekly.name

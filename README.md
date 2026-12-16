@@ -97,7 +97,7 @@ eval/             Golden-set eval harness (consumes eval/golden_set.json)
 scripts/          Content ingestion, patient registration (prints a hash-only INSERT), success-metrics report from exported logs
 content/          Approved practice knowledge (local equivalent of the bucket's approved/)
 tests/            pytest suite (232 tests)
-.github/          CI workflow: pytest + Launch Gate + terraform fmt/validate
+.github/          CI (pytest + Launch Gate + terraform fmt/validate) and CD (SHA-tagged image → Cloud Run, Workload Identity Federation)
 docs/             This project's own documentation (architecture, runbook, gaps, interview notes)
 ```
 
@@ -249,7 +249,7 @@ unverified. The full list — with reasoning for each — is in
 - Booking idempotency is persistent (BigQuery `idempotency_ledger`, keyed by patient + reason), but each booking turn pays ~2–4 s of DML, so booking turns miss the p95 latency target.
 - The confirmation SMS passes a real consent check, but delivery is simulated (`sms_delivery: "simulated"`): no SMS provider is connected.
 - Approving content publishes it on the next weekly job run; the only automated check before publication is "not empty".
-- CI runs `pytest`, the Launch Gate and `terraform validate` on every push; Terraform state is remote (GCS), but CD is not built yet: images are built with Cloud Build and deployed with gcloud (RUNBOOK §3).
+- CI runs `pytest`, the Launch Gate and `terraform validate` on every push; CD (`deploy.yml`, Workload Identity Federation) builds and deploys the image after CI passes on `main`, but Terraform is still applied by hand and there is no post-deploy smoke test or approval step (KNOWN_GAPS §7).
 - Call sessions, the per-call budget and the rate limiter live in memory per Cloud Run instance; a shared store (Firestore/Redis) is post-MVP.
 - A token left `pending` in the booking ledger (crash mid-write) alerts but is resolved by a person (RUNBOOK §7.1), never re-claimed automatically.
 - Rate limiting is in-memory per Cloud Run instance; there is no network-edge protection (Cloud Armor) yet.

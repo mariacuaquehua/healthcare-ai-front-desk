@@ -127,6 +127,51 @@ effect** on existing resources. New images go out with gcloud, to the
 service **and** the job (they share the image) — RUNBOOK §3.4.
 Environment variables, on the other hand, are still managed by Terraform.
 
+### CD from GitHub Actions (ADR-039)
+
+`.github/workflows/deploy.yml` builds the image tagged with the commit SHA
+and deploys it to the service and the job after CI passes on `main`. It
+authenticates with Workload Identity Federation (`wif.tf`): no key exists.
+It deploys the image only; this Terraform stays manual.
+
+1. In `terraform.tfvars`:
+
+   ```hcl
+   enable_cd         = true
+   github_repository = "<owner>/<repo>"
+   ```
+
+2. `terraform -chdir=infra plan`, then `apply`. Expected: the `sts` API, a
+   pool `github-<env>`, a provider `github-oidc`, the service account
+   `hcfd-deploy-<env>` and its five grants (Artifact Registry writer on the
+   repository, `run.developer` on the service and on the job, `actAs` on the
+   two runtime accounts) — nothing at project level.
+
+3. Read the two values for GitHub:
+
+   ```bash
+   terraform -chdir=infra output -raw cd_workload_identity_provider
+   terraform -chdir=infra output -raw cd_deployer_service_account
+   ```
+
+4. In GitHub → Settings → Secrets and variables → Actions:
+   - **Secrets:** `GCP_PROJECT_ID` (your project id), `WIF_PROVIDER` (the
+     first output), `DEPLOY_SERVICE_ACCOUNT` (the second).
+   - **Variables:** `GCP_REGION` (e.g. `us-central1`), `CLOUD_RUN_SERVICE`
+     (`terraform output -raw cloud_run_service_name`), `INGEST_JOB`
+     (`terraform output -raw ingest_job_name`).
+
+   The project id is a secret so GitHub masks it in the logs, which are
+   public in a public repository.
+
+5. Push to `main` (or run the `deploy` workflow by hand from the Actions
+   tab). The image tag is the commit SHA:
+   `gcloud run services describe <service> --region=<region> --format="value(spec.template.spec.containers[0].image)"`.
+
+Only runs of `<owner>/<repo>` on `refs/heads/main` can get a token
+(`attribute_condition` in `wif.tf`); pull requests, forks and other
+branches cannot deploy.
+
 ## After the apply
 
 Upload the real secret values (Terraform only creates the secret container,
@@ -185,4 +230,5 @@ reports the models as `unpriced_models` and the cost alert never fires.
 - An alert on failed ingest job executions (`monitoring.tf` alerts on
   turns, calls and bookings, none on the job — KNOWN_GAPS §13)
 - A `time_sleep` between the log-based metrics and the alert policies, so
-  the first `apply` does not need a retry (needed for unattended CD)
+  the first `apply` does not need a retry (needed only if CD ever applies
+  Terraform; today it deploys the image only, ADR-039)

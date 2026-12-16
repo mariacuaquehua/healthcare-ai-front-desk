@@ -14,6 +14,11 @@ container_image = "us-central1-docker.pkg.dev/your-gcp-project-id/healthcare-ai/
 
 alert_notification_email = "you@example.com"
 
+# ADR-039: CD from GitHub Actions through Workload Identity Federation
+# (wif.tf). Builds and deploys the image only; infrastructure stays manual.
+# enable_cd         = true
+# github_repository = "your-github-user/your-repo"
+
 # INC-131 (monitoring.tf). Prices: USD per MILLION tokens, [input, output],
 # copied from the current Vertex AI pricing page — the values below are
 # placeholders, not real prices. Any model left out is reported as

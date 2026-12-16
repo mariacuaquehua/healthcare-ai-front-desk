@@ -110,10 +110,18 @@ First time on a new project? Do the one-time setup in
 [`infra/README.md`](../infra/README.md) (Artifact Registry repository,
 `terraform.tfvars`, first `apply`) and come back here.
 
-Order matters: **build the image → apply infrastructure → deploy the
-image.** The image must exist before Terraform references it, and new code
-may need infrastructure (a column, a permission) that only the `apply`
-creates.
+**With CD set up (ADR-039, infra/README.md "CD from GitHub Actions"):** a
+push to `main` that passes CI is built and deployed by
+`.github/workflows/deploy.yml` — §3.2 and §3.4 happen on their own, with
+the commit SHA as the image tag. You still do §3.3 by hand, and **before**
+pushing code that needs the new infrastructure (a column, an env var, a
+permission). Watch it with `gh run list --workflow=deploy --limit 3`.
+Rollback: `gcloud run services update-traffic $SERVICE --to-revisions=<previous-revision>=100 --region=$REGION`.
+
+Without CD, by hand — order matters: **build the image → apply
+infrastructure → deploy the image.** The image must exist before Terraform
+references it, and new code may need infrastructure (a column, a
+permission) that only the `apply` creates.
 
 ### 3.1 Check locally first
 

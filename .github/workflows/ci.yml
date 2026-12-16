@@ -10,9 +10,10 @@
 #   tests-and-launch-gate : pytest + eval/run_evals.py (exit 1 on NO-GO)
 #   terraform             : fmt -check + validate, without a backend or creds
 #
-# CD (build an image tagged with the commit SHA, deploy it) is NOT here yet:
-# it needs remote Terraform state and Workload Identity Federation first
-# (docs/KNOWN_GAPS.md §7).
+# CD lives in deploy.yml (ADR-039): it runs after this workflow succeeds
+# for a push to main, builds the image tagged with the commit SHA and
+# deploys it. The workflow name "ci" below is what deploy.yml listens for:
+# renaming it breaks CD.
 
 name: ci
 

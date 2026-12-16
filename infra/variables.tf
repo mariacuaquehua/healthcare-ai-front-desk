@@ -175,6 +175,24 @@ variable "practice_timezone" {
   default     = "America/Los_Angeles"
 }
 
+variable "enable_cd" {
+  description = "Create the Workload Identity Federation pool, provider and deployer service account that GitHub Actions uses to build and deploy the image (wif.tf, ADR-039). Off by default."
+  type        = bool
+  default     = false
+}
+
+variable "github_repository" {
+  description = "GitHub repository allowed to deploy, as \"owner/repo\". Only its runs on main can impersonate the deployer. Required when enable_cd is true."
+  type        = string
+  default     = ""
+}
+
+variable "artifact_registry_repository" {
+  description = "Artifact Registry Docker repository holding the app image (created by hand, infra/README.md). The deployer may push only to it."
+  type        = string
+  default     = "healthcare-ai"
+}
+
 variable "enable_public_edge" {
   description = "Create the Load Balancer + Cloud Armor edge in network.tf (ADR-020). Off by default: the service stays private and IAM-only (ADR-023). Read the checklist at the top of network.tf before enabling."
   type        = bool
