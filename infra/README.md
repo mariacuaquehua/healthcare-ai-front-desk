@@ -2,12 +2,17 @@
 
 Provisions the blueprint's base infrastructure: GCP APIs, a GCS bucket
 (`staging/` / `approved/`), the BigQuery dataset and tables
-(`practice_brain_embeddings`, `pms_appointments`, `idempotency_ledger`,
-`consent_registry`, `turn_telemetry`), two least-privilege service accounts,
+(`practice_brain_embeddings`, `idempotency_ledger`, `consent_registry`,
+`patients` — the hash-only registry the booking dialog checks, ADR-038 —, and
+`pms_appointments` / `turn_telemetry`, which no code writes to yet —
+KNOWN_GAPS §2 and §11), two least-privilege service accounts,
 Secret Manager secret containers, the Cloud DLP templates for PII/PHI redaction
 (`dlp.tf`, ADR-008), the Cloud Run service, the weekly Practice Brain ingest
 job and its Cloud Scheduler trigger (`ingest_job.tf`, ADR-035), and the
-INC-131 log-based metrics and alert policies (`monitoring.tf`).
+log-based metrics and alert policies for INC-104, INC-123 and INC-131
+(`monitoring.tf`: cost, latency, volume, model fallback, per-call budget,
+per-call booking completion, stuck ledger tokens). Terraform state lives
+in a GCS bucket created once by hand (step 3 below, ADR-037).
 
 This file covers the **one-time setup** and deploy lessons. For every
 release afterwards — build, `validate` / `plan` / `apply`, deploy, and the
@@ -56,10 +61,31 @@ gcloud artifacts repositories create healthcare-ai \
 gcloud builds submit --tag <REGION>-docker.pkg.dev/<PROJECT_ID>/healthcare-ai/app:<TAG> .
 ```
 
-**3. Validate and apply.**
+**3. Create the remote state bucket** (once per project). State lives in
+GCS, not on your machine, so CD and any second machine share it. A backend
+cannot create its own bucket, so this one is made by hand and stays out of
+Terraform: a `destroy` can never delete the state it runs on.
 
 ```bash
-terraform -chdir=infra init
+gcloud storage buckets create gs://<PROJECT_ID>-tfstate --location=<REGION> --uniform-bucket-level-access --public-access-prevention
+gcloud storage buckets update gs://<PROJECT_ID>-tfstate --versioning
+cp infra/backend.hcl.example infra/backend.hcl
+# edit: bucket = "<PROJECT_ID>-tfstate"
+```
+
+- **Versioning** keeps every past state: a corrupted or bad state is
+  restored from an older object version.
+- **State holds sensitive values in plain text** (resource ids, service
+  account emails). Only project owners can read the bucket today; when CD
+  arrives, its service account gets access to this bucket only, never
+  project-wide storage roles.
+- Locking is built into the GCS backend (a `.tflock` object), so two
+  `apply` runs cannot write the state at the same time.
+
+**4. Validate and apply.**
+
+```bash
+terraform -chdir=infra init -backend-config=backend.hcl
 terraform -chdir=infra fmt -recursive
 terraform -chdir=infra validate
 terraform -chdir=infra plan -out=tfplan
@@ -71,8 +97,25 @@ The alert policies in `monitoring.tf` can fail on the first `apply` with
 seconds earlier and take a few minutes to propagate. Wait ~10 minutes and
 run `plan` + `apply` again.
 
-**4. Check it came up** with the smoke tests in
+**5. Check it came up** with the smoke tests in
 [`docs/RUNBOOK.md` §4](../docs/RUNBOOK.md#4-smoke-tests-curl).
+
+### Moving an existing local state to GCS
+
+For a project first applied with local state (`infra/terraform.tfstate`):
+create the bucket and `backend.hcl` as in step 3, then
+
+```bash
+terraform -chdir=infra init -migrate-state -backend-config=backend.hcl
+```
+
+Answer `yes` to copy the state. Then `terraform -chdir=infra plan` must
+say **No changes**: the same resources, now read from GCS. Terraform leaves
+the old local file behind: move `terraform.tfstate` and
+`terraform.tfstate.backup` out of the repository folder as a backup (never
+commit them) and delete them once the remote state has been used for a
+real `apply`. Two copies of the state that both get applied is how
+resources end up duplicated or destroyed.
 
 ### Why later images are deployed with gcloud
 
@@ -139,8 +182,7 @@ reports the models as `unpriced_models` and the cost alert never fires.
   for portfolio-scale volume
 - Manage the Artifact Registry repository in Terraform (today it is created
   once with `gcloud`, see Usage above)
-- Remote state backend (`backend "gcs"`, commented out in `versions.tf`)
-- An alert on failed ingest job executions (`monitoring.tf` has the turn
-  and fallback alerts only — KNOWN_GAPS §13)
+- An alert on failed ingest job executions (`monitoring.tf` alerts on
+  turns, calls and bookings, none on the job — KNOWN_GAPS §13)
 - A `time_sleep` between the log-based metrics and the alert policies, so
   the first `apply` does not need a retry (needed for unattended CD)

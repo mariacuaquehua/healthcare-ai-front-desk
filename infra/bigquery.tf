@@ -40,7 +40,10 @@ resource "google_bigquery_table" "practice_brain_embeddings" {
   labels = var.labels
 }
 
-# pms_appointments: local mirror of appointments booked via pms_book_appointment.
+# pms_appointments: planned local mirror of appointments booked in the PMS.
+# NOT WRITTEN BY ANY CODE YET: the appointment lives in the PMS (FakeBookingWriter,
+# in memory, on GCP); BigQuery keeps only the idempotency_ledger row with the
+# confirmation. KNOWN_GAPS §2.
 resource "google_bigquery_table" "pms_appointments" {
   dataset_id = google_bigquery_dataset.practice_brain.dataset_id
   table_id   = "pms_appointments"
@@ -89,7 +92,35 @@ resource "google_bigquery_table" "idempotency_ledger" {
   labels = var.labels
 }
 
-# turn_telemetry: per-phase latency breakdown, tokens and exact cost per turn (Layer 4).
+# patients: the registry the booking dialog checks before booking (ADR-038).
+# Minimum necessary: no name, no birth date, no phone. identity_hash =
+# sha256(practice_id|first|last|date_of_birth), names normalized
+# (src/booking/patients.py: identity_hash). The app only reads it (SELECT
+# by practice_id + identity_hash); rows are added by staff with
+# scripts/patient_record.py. New callers are never registered by the agent.
+resource "google_bigquery_table" "patients" {
+  dataset_id = google_bigquery_dataset.practice_brain.dataset_id
+  table_id   = "patients"
+  project    = var.project_id
+
+  deletion_protection = var.environment == "prod"
+
+  clustering = ["practice_id", "identity_hash"]
+
+  schema = jsonencode([
+    { name = "patient_id", type = "STRING", mode = "REQUIRED" },
+    { name = "practice_id", type = "STRING", mode = "REQUIRED" },
+    { name = "identity_hash", type = "STRING", mode = "REQUIRED" },
+    { name = "status", type = "STRING", mode = "REQUIRED" }, # active | inactive
+    { name = "created_at", type = "TIMESTAMP", mode = "REQUIRED" },
+  ])
+
+  labels = var.labels
+}
+
+# turn_telemetry: planned BigQuery sink for per-turn latency, tokens and cost (Layer 4).
+# NOT WRITTEN BY ANY CODE YET: turn_telemetry is a structured log line, read by the
+# log-based metrics in monitoring.tf and by scripts/success_metrics.py. KNOWN_GAPS §11.
 resource "google_bigquery_table" "turn_telemetry" {
   dataset_id = google_bigquery_dataset.practice_brain.dataset_id
   table_id   = "turn_telemetry"

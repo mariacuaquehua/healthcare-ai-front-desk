@@ -28,7 +28,7 @@ always match what is deployed.
 ```bash
 export PROJECT_ID=<your-project-id>
 export REGION=us-central1
-export TAG=v8                                   # bump on every release
+export TAG=v14                                  # bump on every release
 export IMAGE=$REGION-docker.pkg.dev/$PROJECT_ID/healthcare-ai/app:$TAG
 
 export SERVICE=$(terraform -chdir=infra output -raw cloud_run_service_name)
@@ -80,7 +80,7 @@ python3 -m scripts.ingest_demo_content --via-api $BASE_URL
 pytest -q
 ```
 
-Expected: all tests pass (192 at the time of writing).
+Expected: all tests pass (232 at the time of writing).
 
 ```bash
 python -m eval.run_evals
@@ -99,7 +99,8 @@ terraform -chdir=infra validate
 
 Expected: `Success! The configuration is valid.` CI runs
 `fmt -check -recursive` and `validate`; run `fmt` locally before
-committing so the check passes.
+committing so the check passes. `-backend=false` skips the GCS state
+bucket, so this step needs no credentials; §3.3 connects to it.
 
 ---
 
@@ -128,6 +129,13 @@ Set the same value as `container_image` in `infra/terraform.tfvars`, so a
 fresh `apply` (and any recreated resource) uses this image.
 
 ### 3.3 Plan and apply the infrastructure
+
+State lives in the GCS bucket named in `infra/backend.hcl` (one-time setup
+in `infra/README.md`). Connect to it first; it is a no-op if already done:
+
+```bash
+terraform -chdir=infra init -backend-config=backend.hcl
+```
 
 ```bash
 terraform -chdir=infra plan -out=tfplan
@@ -218,40 +226,54 @@ Expected: `route: "emergency"`, a handoff to the clinical team ("I'm
 connecting you with a member of our clinical team right now..."), and no
 booking — the emergency check runs before anything else.
 
-### 4.4 Booking through the MCP agent, with consent (ADR-033, INC-104, INC-138)
+### 4.4 Booking: identify, offer, book, with consent (ADR-038, INC-104, INC-138)
 
-First record consent for the test number (§5). Then:
+A booking takes several turns of ONE call (same `call_id`). Locally the
+fictional demo patient Ana Lopez (March 14, 1990) already exists; on GCP,
+add her first (§5.3). Record consent for the test number (§5). Then send
+these four turns in order:
 
 ```bash
-curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" \
-  -d '{"practice_id":"demo-practice","caller_text":"I would like to book a cleaning","caller_phone_number":"+15550002222"}'
+curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","caller_text":"I would like to book a cleaning","caller_phone_number":"+15550002222","call_id":"book-test-1"}'
+curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","caller_text":"Ana Lopez","caller_phone_number":"+15550002222","call_id":"book-test-1"}'
+curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","caller_text":"March 14, 1990","caller_phone_number":"+15550002222","call_id":"book-test-1"}'
+curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","caller_text":"the first one works","caller_phone_number":"+15550002222","call_id":"book-test-1"}'
 ```
 
-Expected:
+Expected, turn by turn (`booking_step`):
 
-- `reason` contains `booking_path=mcp_agent` (GCP only — locally no model
-  runs, so the reason has no `booking_path` and the booking is
-  deterministic);
-- a `booking_confirmation_id`;
-- `sms_sent: true` with `sms_delivery: "simulated"` — consent passed, but
-  no SMS provider is connected, so nothing reaches the phone
-  (KNOWN_GAPS §14).
+1. `ask_name`, `intent: "book"`;
+2. `ask_dob`, `intent: "answer"`;
+3. `offer` — "I found your record" and two open times;
+4. `booked` — a `booking_confirmation_id`, the date and time, and
+   `sms_sent: true` with `sms_delivery: "simulated"` (consent passed, no
+   SMS provider: KNOWN_GAPS §14).
 
-**Same request again** (idempotency, INC-104): the **same**
-`booking_confirmation_id`, a reply saying the appointment already exists,
-and `sms_sent: false` (a repeat booking is not re-texted). The key is
-patient + reason for 30 days, so use a new number or a new reason
-(`checkup`, `filling`, ...) to test a fresh booking.
+On GCP `intent_decided_by` is the pinned model (`rules` means the intent
+agent fell back). No response, and no log line, contains the name or the
+birth date; `redacted_text` shows DLP placeholders on turns 2 and 3.
+
+Variations worth one call each:
+
+- turn 4 as `anything on Thursday afternoon?` → `offer` with Thursday
+  afternoon times;
+- turn 3 as `wait, what time do you close on Friday?` → `route: "faq"`,
+  `booking_step: "faq_detour"`, the answer, then the birth-date question
+  again;
+- turn 2 as a name that is not registered → `not_found_retry` after the
+  birth date, then `handoff_not_found` on the second miss.
+
+**Same booking again in a new call** (idempotency, INC-104): the **same**
+`booking_confirmation_id`, `booking_step: "already_booked"`, and
+`sms_sent: false`. The key is the patient + reason for 30 days, so use
+another reason (`checkup`, `filling`, ...) for a fresh booking.
 
 ### 4.5 Booking without consent (INC-138)
 
-```bash
-curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" \
-  -d '{"practice_id":"demo-practice","caller_text":"I would like to book a checkup","caller_phone_number":"+15550003333"}'
-```
-
-Expected: booked (`booking_confirmation_id` present) but
-`sms_sent: false`, `sms_delivery: null`.
+The same four turns as §4.4 with a new `call_id`, the reason `checkup` and
+a number with no consent (`+15550003333`). Expected on the last turn:
+`booked` (`booking_confirmation_id` present) but `sms_sent: false`,
+`sms_delivery: null`.
 
 ### 4.6 Cancel never writes (ADR-025)
 
@@ -320,34 +342,34 @@ instance; KNOWN_GAPS §11).
 
 ### 4.10 Booking completion per call (INC-123)
 
-One call that first forgets the callback number, then books:
+Run §4.4 with a new `call_id` (`booking-test-1`) and the reason
+`filling`, but give a wrong birth date on turn 3 (`January 1, 1990`), then
+the name and the right date again (the dialog allows one retry).
 
-```bash
-curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" \
-  -d '{"practice_id":"demo-practice","caller_text":"I would like to book a filling","call_id":"booking-test-1"}'
-
-curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" \
-  -d '{"practice_id":"demo-practice","caller_text":"I would like to book a filling","caller_phone_number":"+15550005555","call_id":"booking-test-1"}'
-```
-
-Expected: the first turn `booking_outcome: "not_completed"`, the second
-`"completed"` with `booking_path: "mcp_agent"` (`deterministic` if the
-agent fell back). In the logs, the call writes exactly two
+Expected: every turn before the booking has `booking_outcome:
+"not_completed"` and `booking_path: "dialog"`; the last one
+`"completed"`. In the logs, the call writes exactly two
 `call_booking_milestone` lines, `attempted` then `completed`: it counts
-as one completed call. Before relying on the alert, paste the
+as one completed call, even though it needed two tries. Before relying on the alert, paste the
 completed/attempted query from `monitoring.tf` (with the service name and
 `6h` filled in) into Metrics Explorer → PromQL and check it returns a
 value.
 
 ### 4.12 Concurrent booking retries write once (INC-104)
 
-The incident: retried PMS writes created duplicate appointments. Send the
-same booking (same phone, same reason) 4 times at once — what a client
-retrying on a timeout does. Use a phone number not used before:
+The incident: retried PMS writes created duplicate appointments. Take one
+call up to the offer (the first three turns of §4.4, new `call_id`
+`concurrent-test-1`, a reason this patient has not booked yet, e.g.
+`whitening`), then send the final answer 4 times at once — what a client
+retrying on a timeout does:
 
 ```bash
-for i in 1 2 3 4; do curl -s -X POST "$BASE_URL/agents/turn" -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","caller_text":"I would like to book a cleaning","caller_phone_number":"+15550009999"}' & done; wait
+for i in 1 2 3 4; do curl -s -X POST "$BASE_URL/agents/turn" -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","caller_text":"the first one","caller_phone_number":"+15550009999","call_id":"concurrent-test-1"}' & done; wait
 ```
+
+The dialog lives in memory per instance (KNOWN_GAPS §15): if a request
+lands on another instance it answers as a new call, which is not a
+failure of this test.
 
 Expected — the only thing that matters is that **at most one
 confirmation number appears**:
@@ -368,8 +390,13 @@ gcloud logging read 'jsonPayload.event="booking_ledger"' --limit=10 --freshness=
 ```
 
 Expected: exactly one `booked`, the rest `in_progress`, `duplicate` or
-`ledger_unavailable`, all with the same `token_ref`. Repeat it a minute
-later: all 4 answer `completed` with the first confirmation (`duplicate`).
+`ledger_unavailable`, all with the same `token_ref`. A request that
+arrives after the winner closed the dialog is answered as a new turn of
+the call (no booking in progress), never as a second booking. A new call
+for the same patient and reason later answers `already_booked` with the
+first confirmation (`duplicate`).
+Last run on GCP: 2026-12-16 (v13, before ADR-038, as 4 identical
+one-turn bookings), passed. Not yet run in the dialog form above.
 
 ### 4.13 The app does not ingest on GCP (ADR-035)
 
@@ -449,6 +476,39 @@ The same INSERT with the `bq` CLI, if you prefer it:
 ```bash
 bq query --use_legacy_sql=false "INSERT INTO \`$PROJECT_ID.$DATASET.consent_registry\` (phone_number, consent_type, granted_at, source) VALUES ('+15550002222', 'informational', CURRENT_TIMESTAMP(), 'manual_test')"
 ```
+
+### 5.3 Patient records (BigQuery `patients`, ADR-038)
+
+A booking needs the caller to be a registered patient. The agent never
+registers anyone: a row is added by staff, and it holds no name or birth
+date — only a hash of them. Locally the in-memory registry already has the
+fictional demo patients (Ana Lopez, March 14, 1990, active; Ben Carter,
+July 2, 1985, inactive). On GCP, print the INSERT for the demo patient:
+
+```bash
+python -m scripts.patient_record --project-id $PROJECT_ID --practice-id demo-practice --patient-id pat-demo-ana > patient.sql
+```
+
+It asks for the name and the date of birth at the prompt (so they stay out
+of the shell history) and writes only the statement, with the hash, to
+`patient.sql`. Run it:
+
+```bash
+bq query --use_legacy_sql=false "$(cat patient.sql)"
+```
+
+Do not paste the statement inside double quotes by hand: the table name is
+quoted with backticks, which bash runs as a command and removes, and
+BigQuery then reports a missing table. Delete `patient.sql` afterwards.
+
+Check it (shows ids and status, no identity data):
+
+```bash
+bq query --use_legacy_sql=false "SELECT patient_id, practice_id, status, created_at FROM \`$PROJECT_ID.$DATASET.patients\`"
+```
+
+To make a patient ineligible (handed to staff), set `status = 'inactive'`.
+The table exists only after `terraform apply` (§3.3).
 
 ---
 
@@ -537,7 +597,7 @@ What healthy looks like:
 | --- | --- |
 | `turn_telemetry.est_cost_usd` | > 0, with `unpriced_models` empty (prices set in `terraform.tfvars`) |
 | `turn_telemetry.model_fallbacks` | 0 |
-| `model_fallback` lines | none; any line with `component=booking_agent` means the MCP agent failed and the deterministic path booked |
+| `model_fallback` lines | none; `component=intent_router` means the intent agent fell back to rules (`intent_decided_by: "rules"` on the turn), `component=identity_extractor` means Cloud DLP failed and the rules read the name/birth date |
 | `ingest_job_finished` | `failed=0`; an idle week shows `already_live` skips |
 | `call_booking_milestone` lines | per call: `attempted`, then usually `completed`; many calls with `attempted` only is the INC-123 signal |
 | `call_budget_exceeded` lines | none in normal traffic; any line is a looping call (INC-131) |
@@ -620,4 +680,5 @@ that the token was used.
 | `/healthz` → 404 on Cloud Run | Paths ending in `z` are reserved | Use `/health` and `/ready` |
 | Gemini 404 | Model retired, or a regional endpoint | Check the pins in `cloud_run.tf`; Gemini uses `global` |
 | DLP rejects your local ADC | No quota project on user credentials | `gcloud auth application-default set-quota-project $PROJECT_ID` |
-| Booking turns slower than 1.5 s | Ledger DML + MCP agent round trips | Known (PRD Quality Bar shortfall); `booking_agent_enabled = false` removes the model round trips |
+| Booking turns slower than 1.5 s | Guard + intent agent (two Gemini calls per turn), DLP on the identification turns, ledger DML on the final turn | Known (PRD Quality Bar shortfall, KNOWN_GAPS §15); the final turn pays the DML |
+| A registered patient is "not found" | The name/date said differs from the record (nickname, middle name, mishearing), the row is for another `practice_id`, or the row is missing | Check `patients` (§5.3); `booking_step` shows `not_found_retry` / `handoff_not_found`; matching is exact by design |

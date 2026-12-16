@@ -13,7 +13,7 @@ with **no network access** and **no `terraform` binary**, so most of `src/`
 and all of `infra/` could only be syntax-checked. That is no longer the
 case:
 
-- **Tests and evals:** the full `pytest` suite (192 tests) and
+- **Tests and evals:** the full `pytest` suite (232 tests) and
   `python -m eval.run_evals` (Launch Gate: GO) pass against the real
   installed dependencies.
 - **Infrastructure:** `infra/` passes `terraform validate` and was applied
@@ -30,9 +30,10 @@ Still **never executed** against a live service:
 - `VertexAILLMJudge` (the `--llm-judge vertex` eval path).
 - `OpenDentalBookingWriter` against a real Open Dental account (see §2);
   in GCP the booking path uses `FakeBookingWriter`.
-- The ADK booking agent choosing and calling the MCP tools with a real
-  Gemini model (see §12). The MCP server itself now runs at `/mcp/` and is
-  tested over real Streamable HTTP in CI.
+- The fallbacks of the ADR-038 intent agent and DLP identity extraction,
+  and the concurrent final answers in the dialog (§15). The main paths
+  were verified on GCP. The new MCP tool signatures (§12) have not run on
+  GCP; the MCP server is tested over real Streamable HTTP in CI.
 - `vector_index_ddl()` (BigQuery `CREATE VECTOR INDEX`) — it only pays off
   with real document volume.
 - `infra/monitoring.tf` (INC-131 log-based metrics + alerts) and the
@@ -72,9 +73,20 @@ Running code for real is what found bugs: the two found by the eval harness
   - The 30-day window is a product assumption, not a clinical rule.
   - **Verified on GCP (2026-12-15)** against the real BigQuery ledger: a
     repeated booking returned the same confirmation. **Concurrent retries
-    verified on GCP (2026-12-16, v13)** with RUNBOOK §4.12: parallel
-    requests for the same booking produced one PMS write, and the other
-    requests were answered as duplicate or in progress.
+    verified on GCP (2026-12-16, v13)** with RUNBOOK §4.12: 4 parallel
+    requests for the same booking gave a single confirmation number — one
+    `booked` in the ledger, no second PMS write. With this, the INC-104
+    fix is verified end to end on GCP; what remains open is the manual
+    resolution of a stuck `pending` token (above) and the `booking_ledger_stuck`
+    alert, which has not been seen firing.
+- **The appointment itself is not stored in BigQuery.** On GCP the PMS is
+  `FakeBookingWriter`, in memory: its appointments disappear when the
+  instance restarts. What BigQuery keeps is the `idempotency_ledger` row
+  (`practice_brain` dataset): token, `status`, timestamps and, in
+  `response_payload`, the confirmation that was returned. The
+  `pms_appointments` table exists in Terraform but **no code writes to it**
+  yet; it is the planned local mirror of PMS bookings, needed once a real
+  PMS is connected.
 - No patient-matching or slot-finding logic exists — `book_appointment`
   assumes a provider and a start time are already decided.
 - There is **no cancel or reschedule integration** at all (see §8).
@@ -129,7 +141,10 @@ Running code for real is what found bugs: the two found by the eval harness
     deploy) and the per-route turn counts would show it.
   - Sessions live in memory per instance (§11): a call that moves to
     another instance counts as a new call there.
-  - **Verified on GCP (2026-12-15):** one call that first gave no callback
+  - Since ADR-038 every turn of a booking dialog reports `not_completed`
+    until the booking, with `booking_path=dialog` and a `booking_step`
+    label; the per-call milestones are unchanged.
+  - **Verified on GCP (2026-12-15), before ADR-038:** one call that first gave no callback
     number (`not_completed`) and then booked through the MCP agent
     (`completed`, `booking_path=mcp_agent`) wrote exactly two milestones,
     `attempted` and `completed`, under one `call_ref`, and the alert stayed
@@ -252,8 +267,10 @@ Still missing:
   protection rule (or ruleset) that requires both CI jobs; that is a GitHub
   setting, not a file in this repository.
 - **CD.** Images are still built with `gcloud builds submit` and rolled out
-  by hand. Order: remote GCS Terraform state → Workload Identity Federation
-  for GitHub Actions → CD (image tagged with the commit SHA, then deploy).
+  by hand. Order: remote GCS Terraform state (done, ADR-037: `backend "gcs"` in
+  `infra/versions.tf`, bucket made once by hand — `infra/README.md`) →
+  Workload Identity Federation for GitHub Actions → CD (image tagged with
+  the commit SHA, then deploy).
 - **The real-model eval path** (`--llm-judge vertex`) never runs in CI; it
   needs GCP credentials and costs money, so it belongs in a manual or
   scheduled workflow.
@@ -304,12 +321,15 @@ harness entry, and have never been run in any form.
 
 ## 11. INC-131 — per-turn cost telemetry and rate limiting
 
-Closed in code, pending a real deploy to confirm:
+Closed in code and deployed on GCP:
 
 - Every `/agents/turn` emits one `turn_telemetry` structured log line
   (latency, estimated cost, tokens, model calls) and `infra/monitoring.tf`
   turns it into log-based metrics with three alerts: p95 latency, p95 cost
-  per turn, and turn volume per 5 min.
+  per turn, and turn volume per 5 min. It is a **log line only**: the
+  BigQuery table also named `turn_telemetry` exists in Terraform but no
+  code writes to it (a planned sink for long-term analysis; today
+  `scripts/success_metrics.py` reads exported logs instead).
 - **Cost is an estimate.** Tokens come from `usage_metadata` when the SDK
   returns it, otherwise from characters / 4 (`cost_estimated: true`).
   Embeddings are always estimated. Prices are a Terraform variable, not
@@ -358,35 +378,28 @@ Closed in code, pending a real deploy to confirm:
     parallel-turns race above. A first attempt seemed to fail only
     because the cap had not been applied (still 60).
 
-## 12. MCP booking agent (ADR-033)
+## 12. MCP tools (ADR-033, partly superseded by ADR-038)
 
-The FastMCP server is served at `/mcp/` by the same app, and for a new
-booking with a callback number the ADK orchestrator runs a booking agent
-whose tools come from `McpToolset` over loopback Streamable HTTP. What is
-verified and what is not:
+The FastMCP server is still served at `/mcp/` by the same app, but since
+ADR-038 nothing in `/agents/turn` calls it: the booking agent that chose
+the tools was removed (with its `BOOKING_AGENT_ENABLED` kill switch), and
+bookings go through the identification dialog (§15). The tools remain for
+other MCP clients: `find_open_slots`, `book_appointment(appointment_reason,
+slot_id)`, `send_appointment_confirmation_sms`, `escalate_to_human`.
 
-- **Verified in CI:** the three tools over the real MCP protocol (uvicorn +
+- **Verified in CI:** the tools over the real MCP protocol (uvicorn +
   FastMCP client), ADK's `McpToolset` discovering them, idempotency and
   consent enforced inside the tools, the schema rejecting unknown reasons,
-  and the agent's fallback chain.
-- **Not verified yet:** a real Gemini model choosing and calling the tools
-  (CI runs no model). Only GCP can show it.
-- **Latency.** A booking turn now adds model round trips (choose the tool,
-  read the result, possibly the SMS tool) on top of the ledger DML (§2), so
-  booking turns are further from the p95 target.
-- **Only one booking path uses MCP.** The FAQ answer, emergencies and
-  cancel/reschedule handoffs do not call tools. `escalate_to_human` is
-  logged, not connected to a real transfer.
-- **The tools trust the identity headers.** Anyone who can invoke the
-  private Cloud Run service could call `/mcp/` with any phone number — the
-  same exposure as the other validation endpoints (§6). App-layer auth
-  closes both.
-- **Toolset per turn.** The agent opens and closes its MCP connection on
-  every booking turn (so no identity or session leaks between callers);
-  a pooled connection would be faster but needs per-caller isolation.
-- **Kill switch:** `BOOKING_AGENT_ENABLED=false` (Terraform
-  `booking_agent_enabled`) routes every booking through the deterministic
-  path without a code change.
+  `book_appointment` refusing a call without an identified patient
+  (`patient_not_identified`) or for a time that is not open (`slot_not_open`).
+- **Verified on GCP (2026-12-15), before ADR-038:** the Gemini booking
+  agent choosing and calling the tools. The new tool signatures have not run
+  on GCP.
+- **The tools trust the identity headers** (`x-practice-id`,
+  `x-caller-phone`, `x-patient-id`). Anyone who can invoke the private
+  Cloud Run service could call `/mcp/` as any patient — the same exposure
+  as the other validation endpoints (§6). App-layer auth closes both.
+- `escalate_to_human` is logged, not connected to a real transfer.
 
 ## 13. Practice Brain content from Cloud Storage (ADR-034, ADR-035)
 
@@ -467,3 +480,64 @@ Out of Scope and Post-MVP Roadmap). What is real and what is not:
   only works with the in-memory gate; on GCP consent is a row in
   `consent_registry`, inserted outside the app (as the PMS or a web form
   would), by design — an API that grants consent would defeat INC-138.
+
+## 15. Patient identification, intent agent and booking dialog (ADR-038)
+
+A booking now identifies the caller (name + date of birth) against the
+`patients` registry before offering times, over several turns. On every
+turn the Guard checks safety and a separate Gemini intent agent decides the
+action; Cloud DLP extracts the name and date of birth. What is verified and
+what is not:
+
+- **Verified in CI (simulated Gemini and DLP clients):** the whole dialog
+  (found, not found + retry, ambiguous, inactive, unclear ×3, caller exit,
+  3 declined offers, slot taken during the call, already booked across
+  calls, two patients sharing a phone, an emergency interrupting, a
+  question in the middle answered and the dialog resumed, 4 parallel final
+  answers writing once); the intent agent's JSON validation and its
+  fallback to rules; DLP extraction and its fallback; that neither the name
+  nor the date of birth reaches a response, a log line or the intent agent.
+- **Verified on GCP (2026-12-16, image v14):** with the `patients` table
+  created by `terraform apply` and the demo patient added with
+  `scripts/patient_record.py`, through the simulator: a full booking
+  (Gemini intent agent deciding each turn, Cloud DLP extracting the name
+  and date of birth, the record found, two times offered, booked); a
+  preference for other times ("Thursday afternoon") and a question in the
+  middle of the booking answered with the dialog resumed; an unregistered
+  caller retried once and handed to staff.
+- **Not verified on GCP yet:** the parallel final answers of RUNBOOK §4.12
+  in the dialog form, the inactive and ambiguous records, and the DLP and
+  intent-agent fallbacks (simulated in CI only).
+- **Cost and latency.** The intent agent is one more Gemini call on every
+  non-emergency turn (an FAQ turn is now Guard + intent + answer = 3), and
+  DLP adds one `inspect_content` on the two identification turns. A booking
+  takes at least 4 turns instead of 1, so a booking CALL costs more and
+  lasts longer; the per-call budget (§11) caps it.
+- **Exact-match identity.** The registry stores a hash of the normalized
+  name + DOB, so a nickname ("Bob" for "Robert"), a middle name the record
+  lacks, or a misheard surname does not match: one retry, then staff.
+  DLP improves what is extracted, not how it matches.
+- **The hash is not a secret.** `identity_hash` is an unsalted SHA-256 of
+  low-entropy data (names + a date): anyone with read access to the table
+  and a name list could test candidates. Read access stays with the app's
+  account; a keyed HMAC with the key in Secret Manager is the fix
+  (roadmap).
+- **No registration by phone.** New callers are handed to staff; rows are
+  added outside the app with `scripts/patient_record.py`. Nothing syncs the
+  registry with a PMS yet (Open Dental's patient API is the roadmap item).
+- **Demo calendar.** Open times come from a weekday grid (9–11, 13–16,
+  1-hour slots, next 14 days, `PRACTICE_TIMEZONE`) minus what the in-memory
+  booking writer already holds, so they reset with each instance. With Open
+  Dental configured the finder returns no slots (`NoAvailability`) and the
+  dialog hands off. A real schedule API is the roadmap item.
+- **Dialog state is in memory**, in the call session (§11): a call whose
+  next turn lands on another instance starts over.
+- **Follow-up is only logged.** After 3 declined offers the caller is told
+  staff will call back; that is a `booking_follow_up` log line, not a task
+  in any system.
+- **Rules fallback is weaker.** Without the model, the router cannot tell a
+  question from an answer inside a dialog (everything that is not an exit
+  is an answer), and the slot reader understands ordinals, weekdays, times
+  and simple preferences only. Each fallback is a `model_fallback` line
+  (`component=intent_router` or `identity_extractor`) and counts toward the
+  existing fallback alert.

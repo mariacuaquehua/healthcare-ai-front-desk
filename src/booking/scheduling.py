@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Protocol
@@ -49,15 +50,29 @@ class BookingWriter(Protocol):
     ) -> AppointmentConfirmation: ...
 
 
+class SlotTaken(Exception):
+    """The PMS refused the write: that provider already has an appointment at
+    that time (someone else took it during the call). Nothing was written."""
+
+
 class FakeBookingWriter:
     """Default implementation — see the module docstring. Idempotent on
     `idempotency_key`: a repeated key returns the original confirmation
     flagged `was_duplicate_request=True` and never writes a new row,
-    regardless of whether the other fields changed between retries."""
+    regardless of whether the other fields changed between retries.
+
+    Like a real schedule, one provider cannot have two appointments at the
+    same start time: a different key for a taken slot raises SlotTaken
+    (ADR-038). In memory, per Cloud Run instance (KNOWN_GAPS §2)."""
 
     def __init__(self) -> None:
         self._by_key: dict[str, AppointmentConfirmation] = {}
+        self._taken: set[tuple[str, str, str]] = set()
+        self._lock = threading.Lock()
         self._next_id = 1
+
+    def is_taken(self, practice_id: str, provider: str, start_time: str) -> bool:
+        return (practice_id, provider, start_time) in self._taken
 
     def book_appointment(
         self,
@@ -69,24 +84,30 @@ class FakeBookingWriter:
         duration_minutes: int,
         idempotency_key: str,
     ) -> AppointmentConfirmation:
-        existing = self._by_key.get(idempotency_key)
-        if existing is not None:
-            logger.info("Idempotency key %s already processed — returning the existing confirmation", idempotency_key)
-            return AppointmentConfirmation(**{**existing.__dict__, "was_duplicate_request": True})
+        with self._lock:
+            existing = self._by_key.get(idempotency_key)
+            if existing is not None:
+                logger.info("Idempotency key already processed — returning the existing confirmation")
+                return AppointmentConfirmation(**{**existing.__dict__, "was_duplicate_request": True})
 
-        confirmation = AppointmentConfirmation(
-            confirmation_id=f"conf-{self._next_id:06d}",
-            practice_id=practice_id,
-            patient_name=patient_name,
-            provider=provider,
-            start_time=start_time,
-            duration_minutes=duration_minutes,
-            idempotency_key=idempotency_key,
-            was_duplicate_request=False,
-        )
-        self._next_id += 1
-        self._by_key[idempotency_key] = confirmation
-        return confirmation
+            slot = (practice_id, provider, start_time)
+            if slot in self._taken:
+                raise SlotTaken()
+
+            confirmation = AppointmentConfirmation(
+                confirmation_id=f"conf-{self._next_id:06d}",
+                practice_id=practice_id,
+                patient_name=patient_name,
+                provider=provider,
+                start_time=start_time,
+                duration_minutes=duration_minutes,
+                idempotency_key=idempotency_key,
+                was_duplicate_request=False,
+            )
+            self._next_id += 1
+            self._by_key[idempotency_key] = confirmation
+            self._taken.add(slot)
+            return confirmation
 
 
 class BookingInProgress(Exception):
@@ -199,6 +220,12 @@ class LedgeredBookingWriter:
                 duration_minutes=duration_minutes,
                 idempotency_key=idempotency_key,
             )
+        except SlotTaken:
+            # Nothing was written: release the token so the same patient can
+            # book another time in the same call (ADR-038).
+            self._ledger.fail(token=idempotency_key)
+            self._log("slot_taken", practice_id, idempotency_key)
+            raise
         except Exception as exc:
             self._ledger.fail(token=idempotency_key)
             self._log("write_failed", practice_id, idempotency_key, logging.WARNING, error_type=type(exc).__name__)
@@ -228,6 +255,11 @@ class LedgeredBookingWriter:
 
 
 _demo_booking_writer = FakeBookingWriter()
+
+
+def demo_booking_writer() -> FakeBookingWriter:
+    """The shared demo PMS, looked up at call time (tests replace it)."""
+    return _demo_booking_writer
 
 
 def get_booking_writer(settings) -> BookingWriter:

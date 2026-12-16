@@ -7,13 +7,8 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from src.agents.scheduler_agent import (
-    FakeSchedulerOrchestrator,
-    booking_idempotency_key,
-    classify_appointment_reason,
-)
+from src.agents.scheduler_agent import classify_appointment_reason, patient_booking_key
 from src.app.main import app
-from src.booking.consent import InMemoryConsentGate
 from src.booking.idempotency import BigQueryIdempotencyLedger, InMemoryIdempotencyLedger
 from src.booking.scheduling import (
     BookingInProgress,
@@ -21,11 +16,7 @@ from src.booking.scheduling import (
     FakeBookingWriter,
     LedgeredBookingWriter,
 )
-from src.guards.guard_model import FakeGuard
-from src.guards.post_guard import FakePostGuard
-from src.guards.redaction import FakeRedactor
-from src.rag.embedder import FakeEmbedder
-from src.rag.practice_brain import InMemoryPracticeBrainWriter
+from tests.booking_helpers import book_through_dialog
 
 client = TestClient(app)
 
@@ -143,62 +134,27 @@ def test_reason_classifier():
     assert classify_appointment_reason("I want to book an appointment") == "general"
 
 
-def test_key_never_contains_the_raw_phone_number():
-    key = booking_idempotency_key("p1", "+15551234567", "cleaning")
-    assert "5551234567" not in key
+def test_key_is_per_identified_patient_and_never_contains_the_patient_id():
+    key = patient_booking_key("p1", "pat-123", "cleaning")
+    assert "pat-123" not in key
     assert key.startswith("p1:") and key.endswith(":cleaning")
-    assert key == booking_idempotency_key("p1", "+15551234567", "cleaning")
-    assert key != booking_idempotency_key("p2", "+15551234567", "cleaning")
-
-
-def _orchestrator(writer):
-    redactor = FakeRedactor()
-    return FakeSchedulerOrchestrator(
-        redactor,
-        FakeGuard(),
-        FakeEmbedder(),
-        InMemoryPracticeBrainWriter(),
-        writer,
-        InMemoryConsentGate(),
-        FakePostGuard(redactor),
-    )
-
-
-def test_same_patient_same_reason_is_not_booked_twice():
-    orchestrator = _orchestrator(LedgeredBookingWriter(FakeBookingWriter(), InMemoryIdempotencyLedger()))
-    first = orchestrator.handle_turn("p1", "I need to book a cleaning", "+15551234567")
-    second = orchestrator.handle_turn("p1", "can I book a cleaning please", "+15551234567")
-    assert first.booking_confirmation_id == second.booking_confirmation_id
-    assert "already have an appointment" in second.response_text
+    assert key == patient_booking_key("p1", "pat-123", "cleaning")
+    assert key != patient_booking_key("p2", "pat-123", "cleaning")
+    assert key != patient_booking_key("p1", "pat-456", "cleaning")
 
 
 def test_same_patient_different_reason_gets_a_new_booking():
-    orchestrator = _orchestrator(LedgeredBookingWriter(FakeBookingWriter(), InMemoryIdempotencyLedger()))
-    cleaning = orchestrator.handle_turn("p1", "I need to book a cleaning", "+15551234567")
-    pain = orchestrator.handle_turn("p1", "I need to book an appointment, my molar hurts", "+15551234567")
-    assert cleaning.booking_confirmation_id != pain.booking_confirmation_id
-
-
-def test_booking_without_callback_number_writes_nothing():
-    inner = _CountingWriter()
-    orchestrator = _orchestrator(LedgeredBookingWriter(inner, InMemoryIdempotencyLedger()))
-    result = orchestrator.handle_turn("p1", "I need to book a cleaning", None)
-    assert result.route == "booking"
-    assert result.booking_confirmation_id is None
-    assert inner.calls == 0
-    assert "callback number" in result.response_text
+    cleaning = book_through_dialog(client, call_id="CA-reason-cleaning")[3]
+    pain = book_through_dialog(client, call_id="CA-reason-pain", request="I need to book an appointment, my molar hurts")[3]
+    assert cleaning["booking_step"] == pain["booking_step"] == "booked"
+    assert cleaning["booking_confirmation_id"] != pain["booking_confirmation_id"]
 
 
 def test_turn_endpoint_dedupes_through_the_default_ledger():
-    payload = {
-        "practice_id": "p-api",
-        "caller_text": "I'd like to book a cleaning",
-        "caller_phone_number": "+15550001111",
-    }
-    first = client.post("/agents/turn", json=payload).json()
-    second = client.post("/agents/turn", json=payload).json()
+    first = book_through_dialog(client, call_id="CA-dedupe-first")[3]
+    second = book_through_dialog(client, call_id="CA-dedupe-second")[3]
     assert first["booking_confirmation_id"] == second["booking_confirmation_id"]
-    assert "already have an appointment" in second["response_text"]
+    assert "haven't created a second one" in second["response_text"]
 
 
 # --- BigQuery ledger, against a fake client -------------------------------------------

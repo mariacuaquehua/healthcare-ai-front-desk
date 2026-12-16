@@ -32,8 +32,18 @@ A caller (voice or SMS) reaches an AI agent that can:
   other response path (Guard Router).
 - Answer questions only from a versioned, per-practice knowledge base —
   never from open-ended generation (Practice Brain / BigQuery Vector Search).
-- Book, reschedule, and confirm appointments idempotently, with consent-gated
-  SMS confirmations (FastMCP tools + Open Dental PMS integration).
+- Decide what the caller wants on every turn with a Gemini intent agent
+  (book, cancel, reschedule, a question, an answer, talk to a person) —
+  even in the middle of a booking, where a question is answered and the
+  booking picks up where it was.
+- Book only for an identified patient: name + date of birth (extracted by
+  Cloud DLP, never by a generative model) checked against a patient
+  registry, then two open times offered and the chosen one booked
+  idempotently, with a consent-gated SMS confirmation. New callers,
+  cancel and reschedule requests are handed to staff.
+- Track each call as one session: a per-call budget hands a looping call to
+  a human, and a per-call booking-completion alert catches a model that
+  answers but books worse.
 - Review every outgoing response for clinical-advice language and PHI leaks
   before it reaches the caller (Post-Guard).
 
@@ -43,24 +53,29 @@ A caller (voice or SMS) reaches an AI agent that can:
 caller (voice/SMS)
       │
       ▼
- Redactor (Cloud DLP)  ──strips PII/PHI──▶  Guard Router (Gemini)
-      │                                           │
-      │                              emergency ───┼─── faq/booking
-      │                                 │          │
-      │                                 ▼          ▼
-      │                         escalate to   Practice Brain (RAG,       Scheduler (ADK agent)
-      │                         human, NOW    BigQuery Vector Search)         │
-      │                                 │          │                          ▼
-      │                                 │          │                  FastMCP tools:
-      │                                 │          │                  book_appointment,
-      │                                 │          │                  send_sms (consent-gated),
-      │                                 │          │                  escalate_to_human
-      │                                 ▼          ▼                          │
-      └───────────────────────▶  Post-Guard (final safety/PHI review)  ◀──────┘
-                                         │
-                                         ▼
-                                   response to caller
+ Redactor (Cloud DLP) ──strips PII/PHI──▶ Guard (Gemini): emergency? ──yes──▶ escalate to a human, NOW
+                                                 │ no
+                                                 ▼
+                              Intent agent (Gemini): what does the caller want?
+                              (knows where the call is in a booking, sees no PHI)
+                                                 │
+        ┌──────────────────┬─────────────────────┼─────────────────────────┬──────────────────┐
+        ▼                  ▼                     ▼                         ▼                  ▼
+  faq: Practice Brain   book: start      answer: booking dialog      cancel/reschedule   talk to a person
+  (RAG, BigQuery        identification   name → DOB (Cloud DLP) →    → staff             → staff
+  Vector Search);                        patients registry →
+  mid-booking → resume                   2 open times → book (idempotent
+                                         ledger) → consent-gated SMS
+        │                  │                     │                         │                  │
+        └──────────────────┴────────▶  Post-Guard (final safety/PHI review)  ◀───────────────┘
+                                                 │
+                                                 ▼
+                                         response to caller
 ```
+
+The booking tools are also served over MCP at `/mcp/` (FastMCP:
+`find_open_slots`, `book_appointment`, `send_appointment_confirmation_sms`,
+`escalate_to_human`) for other agents to call.
 
 Full component-by-component detail, the incident-to-decision mapping, and
 the complete ADR log live in the "Architecture Blueprint" living doc (see
@@ -73,13 +88,16 @@ src/
   app/            FastAPI app, settings, Jinja2 web simulator
   guards/         Redaction (DLP), Guard Router, Post-Guard
   rag/            Chunking, embeddings, Practice Brain (BigQuery Vector Search)
-  agents/         Scheduler orchestrator (google-adk)
-  booking/        Idempotent booking, consent gate, Open Dental PMS client
+  agents/         Scheduler orchestrator (google-adk), intent agent
+  booking/        Booking dialog, patient registry, identity (DLP), open slots, idempotent booking, consent gate, Open Dental PMS client
   mcp_server/     FastMCP tool layer
   observability/  Structured JSON logging, custom metrics
-infra/            Terraform (Cloud Run, BigQuery, IAM, DLP, Secret Manager, Storage)
+infra/            Terraform (Cloud Run, ingest job, BigQuery, IAM, DLP, Secret Manager, Storage, Monitoring); state in GCS
 eval/             Golden-set eval harness (consumes eval/golden_set.json)
-tests/            pytest suite (192 tests)
+scripts/          Content ingestion, patient registration (prints a hash-only INSERT), success-metrics report from exported logs
+content/          Approved practice knowledge (local equivalent of the bucket's approved/)
+tests/            pytest suite (232 tests)
+.github/          CI workflow: pytest + Launch Gate + terraform fmt/validate
 docs/             This project's own documentation (architecture, runbook, gaps, interview notes)
 ```
 
@@ -111,7 +129,7 @@ end-to-end on Fakes.
 ### Running tests and evals
 
 ```bash
-pytest -q                    # 192 tests
+pytest -q                    # 232 tests
 python -m eval.run_evals     # Launch Gate: GO/NO-GO on the 3 must-pass scenarios
 ```
 
@@ -231,12 +249,15 @@ unverified. The full list — with reasoning for each — is in
 - Booking idempotency is persistent (BigQuery `idempotency_ledger`, keyed by patient + reason), but each booking turn pays ~2–4 s of DML, so booking turns miss the p95 latency target.
 - The confirmation SMS passes a real consent check, but delivery is simulated (`sms_delivery: "simulated"`): no SMS provider is connected.
 - Approving content publishes it on the next weekly job run; the only automated check before publication is "not empty".
-- CI runs `pytest`, the Launch Gate and `terraform validate` on every push; CD is not built: images are built with Cloud Build and deployed with gcloud (RUNBOOK §3).
+- CI runs `pytest`, the Launch Gate and `terraform validate` on every push; Terraform state is remote (GCS), but CD is not built yet: images are built with Cloud Build and deployed with gcloud (RUNBOOK §3).
+- Call sessions, the per-call budget and the rate limiter live in memory per Cloud Run instance; a shared store (Firestore/Redis) is post-MVP.
+- A token left `pending` in the booking ledger (crash mid-write) alerts but is resolved by a person (RUNBOOK §7.1), never re-claimed automatically.
 - Rate limiting is in-memory per Cloud Run instance; there is no network-edge protection (Cloud Armor) yet.
 - Coverage Check (insurance eligibility) is out of the MVP.
 - Pinned Gemini model IDs have retirement dates that are tracked by hand.
 - Re-ingesting a Practice Brain version duplicates its chunks: `chunk_id` is random and the BigQuery load only appends. The weekly job avoids it by skipping versions already in BigQuery; a manual `/rag/ingest` does not.
-- Cancel and reschedule requests are detected with English keywords and handed to staff; they never touch the PMS, and paraphrases or other languages are not detected yet.
+- Cancel and reschedule requests are handed to staff; they never touch the PMS.
+- The patient-identification booking flow and the intent agent (ADR-038) are verified on GCP on their main paths; their fallbacks and the concurrent case are tested in CI only. Identity is an exact match of name + date of birth, the open times come from a demo calendar, and each booking turn adds a Gemini call (KNOWN_GAPS §15).
 
 ## Honesty notes: what actually ran
 
@@ -251,6 +272,15 @@ for real:
   Post-Guard, `text-embedding-005` embeddings, BigQuery Vector Search, the ADK
   scheduler agent and the BigQuery consent gate — was exercised end to end
   through the web simulator on Cloud Run.
+- The incident controls were tested on GCP: the booking agent over MCP,
+  idempotent and concurrent bookings against the real ledger (INC-104), a
+  chaos test of the model fallback (INC-123), per-call booking milestones,
+  and the per-call budget handoff with its alert email (INC-131). What was
+  never triggered is listed in `docs/KNOWN_GAPS.md`.
+- The patient-identification booking dialog and the intent agent
+  (ADR-038), which replaced the MCP booking agent in `/agents/turn`, were
+  tested on GCP: a full booking, a preference for other times, a question
+  in the middle of a booking, and an unregistered caller.
 
 Getting there surfaced real deployment bugs that are documented in
 [`infra/README.md`](infra/README.md#deployment-notes): Gemini 2.5 models
@@ -283,7 +313,7 @@ case summary and a one-line portfolio blurb.
 
 ## License
 
-Copyright (c) 2026 <YOUR NAME>. All rights reserved.
+Copyright (c) 2026 Maria Natividad Cuaquehua Amador. All rights reserved.
 
 This repository is **source-available for viewing and learning only**. You
 may read it, clone it, and run it privately — on your own cloud resources —

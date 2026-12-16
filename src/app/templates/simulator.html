@@ -47,6 +47,16 @@
     Every message is one turn of the current call: the first turn opens a call session on the server and the
     page sends its <code>call_id</code> back on the next turns. <b>New call</b> hangs up and starts another one
     (new session, new per-call budget). <span id="callInfo"></span>
+  </p>
+  <p class="note">
+    <b>Booking demo</b> (practice <code>demo-practice</code>, run locally): ask for an appointment, then identify
+    as the fictional patient <b>Ana Lopez</b>, born <b>March 14, 1990</b>, and pick one of the offered times — or
+    ask for others ("anything Thursday afternoon?"), or ask a question in the middle ("what are your hours?").
+    <i>Ben Carter, July 2, 1985</i> is an inactive record (handed to staff). Any other name is not a patient. On
+    GCP the registry is the BigQuery <code>patients</code> table, seeded with
+    <code>scripts/patient_record.py</code>.
+  </p>
+  <p class="note">
     This page is a validation surface for demoing the pipeline end to end; it is not a real telephony client.
   </p>
 
@@ -72,6 +82,9 @@ function addTurn(callerText, result) {
   wrap.className = 'turn';
   const routeClass = result.route === 'emergency' ? 'emergency' : (result.route === 'booking' ? 'booking' : '');
   const metaParts = [`route=${result.route}`, `backend=${result.orchestrator_backend}`];
+  // ADR-038: what the intent agent decided, and who decided it (a model, or "rules").
+  if (result.intent) metaParts.push(`intent=${result.intent} (${result.intent_decided_by})`);
+  if (result.booking_step) metaParts.push(`step=${result.booking_step}`);
   if (result.post_guard_violations && result.post_guard_violations.length) {
     metaParts.push(`post-guard: ${result.post_guard_violations.join(', ')}`);
   }

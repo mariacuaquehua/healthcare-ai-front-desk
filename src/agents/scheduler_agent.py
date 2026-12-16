@@ -20,24 +20,46 @@ Same Fake/Real pattern as src/guards/ and src/rag/: `SchedulerOrchestrator`
 is the interface; `FakeSchedulerOrchestrator` chains the existing Fake
 components without calling any LLM (deterministic, for tests/CI);
 `ADKSchedulerOrchestrator` uses real google-adk for the FAQ turn (composing
-the answer from the retrieved chunks) and keeps real booking as an explicit
-stub until Phase 8 (real PMS).
+the answer from the retrieved chunks).
+
+Every turn, in both (ADR-038):
+
+    Redactor -> Guard (safety: emergency?) -> intent agent (what does the
+    caller want?) -> route: faq | book | answer | cancel/reschedule |
+    talk_to_human -> Post-Guard
+
+The intent agent (src/agents/intent_router.py, Gemini on GCP, rules
+locally) decides the action, knowing where the call is in a booking. The
+booking itself is a multi-turn dialog (src/booking/dialog.py): identify the
+caller by name + date of birth (Cloud DLP extracts them), look them up in
+the patient registry, offer open times, book the one chosen. Its state
+lives in the call session, passed in as `call_state`. The Guard runs on
+every turn, so an emergency interrupts a booking; a question in the middle
+of one is answered and the dialog picks up where it was.
 """
 
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
+from src.agents.intent_router import (  # noqa: F401 — classify_booking_action re-exported
+    DialogContext,
+    IntentRouter,
+    RuleIntentRouter,
+    TurnIntent,
+    classify_booking_action,
+)
+from src.booking.availability import DemoCalendar, SlotFinder, taken_checker
 from src.booking.consent import ConsentGate
+from src.booking.dialog import BookingFlow
+from src.booking.identity import IdentityExtractor
+from src.booking.patients import PatientDirectory, demo_directory
 from src.booking.policy import (  # noqa: F401 — re-exported: tests and callers import them from here
     SMS_DELIVERY,
-    book_for_caller,
-    booking_idempotency_key,
-    booking_response_text,
     classify_appointment_reason,
+    patient_booking_key,
 )
 from src.booking.scheduling import BookingWriter
 from src.guards.guard_model import GuardModel
@@ -54,8 +76,9 @@ logger = logging.getLogger("healthcare_ai_front_desk.agents")
 @dataclass(frozen=True)
 class TurnResult:
     redacted_text: str
-    # "handoff": the call was handed to a human before the pipeline ran
-    # (INC-131 per-call budget, src/app/call_budget.py).
+    # "handoff": the call was handed to a human — before the pipeline ran
+    # (INC-131 per-call budget, src/app/call_budget.py), or because the
+    # intent agent heard the caller ask for a person outside a booking.
     route: Literal["emergency", "faq", "booking", "handoff"]
     reason: str
     response_text: str
@@ -68,20 +91,28 @@ class TurnResult:
     sms_sent: bool = False
     sms_delivery: str | None = None
     post_guard_violations: list[str] | None = None
-    # INC-123 detection: for a NEW-booking attempt, "completed" (a
-    # confirmation exists, new or already booked) or "not_completed"
-    # (handed to staff, need callback, unavailable, in progress). None for
-    # every other turn, cancel/reschedule included. booking_path says who
-    # booked: "mcp_agent" or "deterministic". turn_telemetry carries both, and
-    # infra/monitoring.tf alerts when the completion rate drops.
+    # INC-123 detection: on every turn of a NEW-booking dialog, "completed"
+    # (a confirmation exists, new or already booked) or "not_completed" (the
+    # call is still being identified/offered times, or was handed to
+    # staff). None for every other turn, cancel/reschedule included.
+    # booking_path is "dialog" (ADR-038). turn_telemetry carries both, and
+    # infra/monitoring.tf alerts when the per-call completion rate drops.
     booking_outcome: str | None = None
     booking_path: str | None = None
+    # ADR-038: which dialog step this turn was (ask_name, offer, booked,
+    # handoff_not_found, faq_detour, ...). A label, never caller data.
+    booking_step: str | None = None
+    # ADR-038: the intent agent's decision (book, faq, answer, ...) and who
+    # made it (a pinned model, or "rules"). None on emergency/budget turns.
+    intent: str | None = None
+    intent_decided_by: str | None = None
 
 
-def _booking_outcome(action: str, confirmation_id: str | None) -> str | None:
-    if action != "book":
-        return None
-    return "completed" if confirmation_id else "not_completed"
+class CallState(Protocol):
+    """What the orchestrator needs from the call session: the booking
+    dialog in progress (src/app/call_session.py)."""
+
+    booking_dialog: Any
 
 
 class SchedulerOrchestrator(Protocol):
@@ -92,35 +123,11 @@ class SchedulerOrchestrator(Protocol):
         caller_phone_number: str | None = None,
         channel: Literal["voice", "sms"] = "voice",
         is_first_turn: bool = True,
+        call_state: CallState | None = None,
     ) -> TurnResult: ...
 
 
-BookingAction = Literal["book", "reschedule", "cancel"]
-
-# The Guard's "booking" route covers schedule, reschedule AND cancel, so the
-# booking branch must tell them apart before writing anything. Checked in
-# this order: if a cancel or reschedule signal appears at all, the turn is
-# never treated as a new booking — wrongly creating an appointment for a
-# caller who asked to cancel is worse than handing a booking request to staff.
-_CANCEL_PATTERN = re.compile(
-    r"\b(cancel\w*|call(ing)? off|can'?t make it|won'?t (be able to )?make it|not (be )?coming)\b",
-    re.IGNORECASE,
-)
-_RESCHEDULE_PATTERN = re.compile(
-    r"\b(reschedul\w*|re-schedul\w*|move|moving|change|push(ed)? back|different (day|time|date))\b",
-    re.IGNORECASE,
-)
-
-
-def classify_booking_action(text: str) -> BookingAction:
-    if _CANCEL_PATTERN.search(text):
-        return "cancel"
-    if _RESCHEDULE_PATTERN.search(text):
-        return "reschedule"
-    return "book"
-
-
-_STAFF_HANDOFF_RESPONSES: dict[BookingAction, str] = {
+_STAFF_HANDOFF_RESPONSES: dict[str, str] = {
     "cancel": (
         "I can't cancel appointments automatically yet, so I haven't changed anything on your "
         "schedule. Let me connect you with a staff member who can cancel it for you."
@@ -132,69 +139,101 @@ _STAFF_HANDOFF_RESPONSES: dict[BookingAction, str] = {
 }
 
 
-def _handle_booking(
-    *,
-    practice_id: str,
-    caller_text: str,
-    caller_phone_number: str | None,
+def build_booking_flow(
     booking_writer: BookingWriter,
     consent_gate: ConsentGate,
-) -> tuple[str, str | None, bool, BookingAction]:
-    """Booking-branch logic shared by Fake and ADK.
-
-    Cancel and reschedule requests are handed off to staff and NEVER write an
-    appointment: there is no PMS cancel/update integration yet, and creating a
-    booking for a caller who asked to cancel is the worst possible outcome.
-
-    A new booking is written idempotently (INC-104) and, only if there is
-    'informational' consent on file for that number, the confirmation is sent
-    by SMS (INC-138/ADR-010) — the appointment is written even if the SMS
-    cannot be sent; they are two independent steps."""
-    action = classify_booking_action(caller_text)
-    if action != "book":
-        logger.info("booking_action=%s handed off to staff, no appointment written", action)
-        return _STAFF_HANDOFF_RESPONSES[action], None, False, action
-    response_text, confirmation_id, sms_sent = _deterministic_book(
-        practice_id=practice_id,
-        caller_text=caller_text,
-        caller_phone_number=caller_phone_number,
+    patients: PatientDirectory | None = None,
+    slots: SlotFinder | None = None,
+    identity: IdentityExtractor | None = None,
+) -> BookingFlow:
+    """Defaults for direct construction (tests, evals): the in-memory demo
+    patients, a demo calendar that sees this writer's booked slots, and the
+    rule-based identity extractor (no DLP)."""
+    return BookingFlow(
+        patients=patients if patients is not None else demo_directory(),
+        slots=slots if slots is not None else DemoCalendar(is_taken=taken_checker(booking_writer)),
         booking_writer=booking_writer,
         consent_gate=consent_gate,
+        identity=identity,
     )
-    return response_text, confirmation_id, sms_sent, action
 
 
-def _deterministic_book(
+_HANDOFF_REQUESTED = "Of course. Let me connect you with a member of our team."
+
+
+def _booking_branch(
     *,
+    flow: BookingFlow,
+    call_state: CallState | None,
     practice_id: str,
     caller_text: str,
     caller_phone_number: str | None,
-    booking_writer: BookingWriter,
-    consent_gate: ConsentGate,
-) -> tuple[str, str | None, bool]:
-    """A new booking without any model: keyword reason, ledger-backed write,
-    consent-gated SMS. Used by the Fake orchestrator and as the ADK booking
-    agent's last fallback — safe to run after a failed agent attempt because
-    the same patient + reason maps to the same idempotency key (ADR-029)."""
-    outcome = book_for_caller(
-        practice_id=practice_id,
-        caller_phone_number=caller_phone_number,
-        reason=classify_appointment_reason(caller_text),
-        booking_writer=booking_writer,
+    guard_reason: str,
+    intent: TurnIntent,
+) -> dict:
+    """Routes every non-faq intent; returns _finalize()'s arguments.
+
+    - cancel / reschedule: handed to staff, and NEVER write an appointment
+      (no PMS cancel/update yet; booking for a caller who asked to cancel is
+      the worst outcome). Any dialog in progress ends.
+    - talk_to_human: handed to staff; ends a dialog in progress.
+    - book (no dialog yet): the dialog starts by asking who is calling.
+    - answer (a dialog in progress): the dialog takes it. It reads the RAW
+      text only through its identity extractor — the name and birth date are
+      exactly what redaction removes — and the slot choice as the intent
+      agent read it.
+
+    The appointment is written idempotently (INC-104) for the identified
+    patient, and the SMS goes out only with 'informational' consent on file
+    (INC-138/ADR-010) — booking and texting are independent steps."""
+    dialog = getattr(call_state, "booking_dialog", None)
+    reason = f"{guard_reason}; intent={intent.intent} ({intent.decided_by})"
+    if intent.intent in ("cancel", "reschedule"):
+        if call_state is not None:
+            call_state.booking_dialog = None
+        logger.info("booking_action=%s handed off to staff, no appointment written", intent.intent)
+        return dict(
+            route="booking",
+            reason=reason,
+            raw_response_text=_STAFF_HANDOFF_RESPONSES[intent.intent],
+            booking_step=f"handoff_{intent.intent}",
+        )
+    if intent.intent == "talk_to_human":
+        if dialog is None:
+            return dict(route="handoff", reason=reason, raw_response_text=_HANDOFF_REQUESTED)
+        reply = flow.exit()
+    elif dialog is None:
+        dialog, reply = flow.start(intent.appointment_reason)
+    else:
+        reply = flow.handle(
+            dialog,
+            practice_id=practice_id,
+            raw_text=caller_text,
+            caller_phone_number=caller_phone_number,
+            slot_answer=intent.slot,
+        )
+    if call_state is not None:
+        call_state.booking_dialog = None if reply.done else dialog
+    return dict(
+        route="booking",
+        reason=f"{reason}; booking_step={reply.step}",
+        raw_response_text=reply.text,
+        booking_confirmation_id=reply.confirmation_id,
+        sms_sent=reply.sms_sent,
+        booking_outcome=reply.outcome,
+        booking_path="dialog",
+        booking_step=reply.step,
     )
-    sms_sent = bool(
-        outcome.status == "booked"
-        and caller_phone_number
-        and consent_gate.has_consent(caller_phone_number, consent_type="informational")
-    )
-    return booking_response_text(outcome, sms_sent), outcome.confirmation_id, sms_sent
+
+
+_EMERGENCY_TEXT = "I'm connecting you with a member of our clinical team right now. Please stay on the line."
 
 
 def _finalize(
     *,
     post_guard: PostGuard,
     redacted_text: str,
-    route: Literal["emergency", "faq", "booking"],
+    route: Literal["emergency", "faq", "booking", "handoff"],
     reason: str,
     raw_response_text: str,
     sources: list[str],
@@ -205,6 +244,8 @@ def _finalize(
     sms_sent: bool = False,
     booking_outcome: str | None = None,
     booking_path: str | None = None,
+    booking_step: str | None = None,
+    intent: TurnIntent | None = None,
 ) -> TurnResult:
     """Single exit point of handle_turn in both orchestrators — NO branch
     builds a TurnResult directly; all of them go through here, so it is
@@ -223,13 +264,120 @@ def _finalize(
         post_guard_violations=decision.violations,
         booking_outcome=booking_outcome,
         booking_path=booking_path,
+        booking_step=booking_step,
+        intent=intent.intent if intent else None,
+        intent_decided_by=intent.decided_by if intent else None,
     )
 
 
-class FakeSchedulerOrchestrator:
-    """Chains Redactor -> GuardModel -> (RAG search | booking stub) ->
-    Post-Guard with no LLM involved. Deterministic: same input, same output —
-    used in tests and in CI (Phase 10 eval harness)."""
+class _Orchestrator:
+    """The turn pipeline shared by Fake and ADK; they differ only in how a
+    FAQ answer is composed (_answer_faq)."""
+
+    _redactor: Redactor
+    _guard: GuardModel
+    _intent_router: IntentRouter
+    _post_guard: PostGuard
+    _booking_flow: BookingFlow
+
+    def _setup(
+        self,
+        *,
+        redactor: Redactor,
+        guard: GuardModel,
+        embedder: Embedder,
+        writer: PracticeBrainWriter,
+        booking_writer: BookingWriter,
+        consent_gate: ConsentGate,
+        post_guard: PostGuard,
+        top_k: int,
+        patients: PatientDirectory | None,
+        slots: SlotFinder | None,
+        intent_router: IntentRouter | None,
+        identity: IdentityExtractor | None,
+    ) -> None:
+        self._redactor = redactor
+        self._guard = guard
+        self._embedder = embedder
+        self._writer = writer
+        self._post_guard = post_guard
+        self._top_k = top_k
+        self._intent_router = intent_router or RuleIntentRouter()
+        self._booking_flow = build_booking_flow(booking_writer, consent_gate, patients, slots, identity)
+
+    def _answer_faq(self, practice_id: str, redacted: str) -> tuple[str, list[str]]:
+        raise NotImplementedError
+
+    def handle_turn(
+        self,
+        practice_id: str,
+        caller_text: str,
+        caller_phone_number: str | None = None,
+        channel: Literal["voice", "sms"] = "voice",
+        is_first_turn: bool = True,
+        call_state: CallState | None = None,
+    ) -> TurnResult:
+        redacted = self._redactor.redact(caller_text)
+        decision = self._guard.classify(redacted)
+        common = dict(
+            post_guard=self._post_guard,
+            redacted_text=redacted,
+            orchestrator_backend=type(self).__name__,
+            channel=channel,
+            is_first_turn=is_first_turn,
+        )
+
+        # 1. Safety first, outside any agent (ADR-012). INC-117: an
+        #    emergency ends any booking dialog in progress.
+        if decision.emergency:
+            if call_state is not None:
+                call_state.booking_dialog = None
+            return _finalize(
+                **common, route="emergency", reason=decision.reason, raw_response_text=_EMERGENCY_TEXT, sources=[]
+            )
+
+        # 2. The intent agent decides the action, knowing where the call is.
+        dialog = getattr(call_state, "booking_dialog", None)
+        intent = self._intent_router.route(redacted, decision, DialogContext.of(dialog))
+
+        # 3. Route.
+        if intent.intent == "faq":
+            text, sources = self._answer_faq(practice_id, redacted)
+            booking = {}
+            if dialog is not None:
+                # A question in the middle of a booking: answer it, then ask
+                # the dialog's question again. The dialog state is unchanged.
+                text = f"{text} {self._booking_flow.resume(dialog)}"
+                booking = dict(booking_outcome="not_completed", booking_path="dialog", booking_step="faq_detour")
+            return _finalize(
+                **common,
+                route="faq",
+                reason=f"{decision.reason}; intent=faq ({intent.decided_by})",
+                raw_response_text=text,
+                sources=sources,
+                intent=intent,
+                **booking,
+            )
+        return _finalize(
+            **common,
+            sources=[],
+            intent=intent,
+            **_booking_branch(
+                flow=self._booking_flow,
+                call_state=call_state,
+                practice_id=practice_id,
+                caller_text=caller_text,
+                caller_phone_number=caller_phone_number,
+                guard_reason=decision.reason,
+                intent=intent,
+            ),
+        )
+
+
+class FakeSchedulerOrchestrator(_Orchestrator):
+    """Chains Redactor -> GuardModel -> intent rules -> (RAG search |
+    booking dialog) -> Post-Guard with no LLM involved. Deterministic: same
+    input, same output — used in tests and in CI (Phase 10 eval harness)."""
 
     def __init__(
         self,
@@ -241,116 +389,36 @@ class FakeSchedulerOrchestrator:
         consent_gate: ConsentGate,
         post_guard: PostGuard,
         top_k: int = 3,
+        patients: PatientDirectory | None = None,
+        slots: SlotFinder | None = None,
+        intent_router: IntentRouter | None = None,
+        identity: IdentityExtractor | None = None,
     ) -> None:
-        self._redactor = redactor
-        self._guard = guard
-        self._embedder = embedder
-        self._writer = writer
-        self._booking_writer = booking_writer
-        self._consent_gate = consent_gate
-        self._post_guard = post_guard
-        self._top_k = top_k
+        self._setup(
+            redactor=redactor, guard=guard, embedder=embedder, writer=writer, booking_writer=booking_writer,
+            consent_gate=consent_gate, post_guard=post_guard, top_k=top_k, patients=patients, slots=slots,
+            intent_router=intent_router, identity=identity,
+        )
 
-    def handle_turn(
-        self,
-        practice_id: str,
-        caller_text: str,
-        caller_phone_number: str | None = None,
-        channel: Literal["voice", "sms"] = "voice",
-        is_first_turn: bool = True,
-    ) -> TurnResult:
-        redacted = self._redactor.redact(caller_text)
-        decision = self._guard.classify(redacted)
-
-        if decision.emergency:
-            return _finalize(
-                post_guard=self._post_guard,
-                redacted_text=redacted,
-                route="emergency",
-                reason=decision.reason,
-                raw_response_text=(
-                    "I'm connecting you with a member of our clinical team right now. "
-                    "Please stay on the line."
-                ),
-                sources=[],
-                orchestrator_backend=type(self).__name__,
-                channel=channel,
-                is_first_turn=is_first_turn,
-            )
-
-        if decision.route == "booking":
-            response_text, confirmation_id, sms_sent, action = _handle_booking(
-                practice_id=practice_id,
-                caller_text=redacted,
-                caller_phone_number=caller_phone_number,
-                booking_writer=self._booking_writer,
-                consent_gate=self._consent_gate,
-            )
-            return _finalize(
-                post_guard=self._post_guard,
-                redacted_text=redacted,
-                route="booking",
-                reason=f"{decision.reason}; booking_action={action}",
-                raw_response_text=response_text,
-                sources=[],
-                orchestrator_backend=type(self).__name__,
-                channel=channel,
-                is_first_turn=is_first_turn,
-                booking_confirmation_id=confirmation_id,
-                sms_sent=sms_sent,
-                booking_outcome=_booking_outcome(action, confirmation_id),
-                booking_path="deterministic" if action == "book" else None,
-            )
-
+    def _answer_faq(self, practice_id: str, redacted: str) -> tuple[str, list[str]]:
         [query_embedding] = self._embedder.embed([redacted])
         hits = self._writer.search(practice_id, query_embedding, self._top_k)
         if not hits:
-            response_text = "I don't have an approved answer for that yet — let me get you a human."
-        else:
-            response_text = hits[0].chunk_text
-        return _finalize(
-            post_guard=self._post_guard,
-            redacted_text=redacted,
-            route="faq",
-            reason=decision.reason,
-            raw_response_text=response_text,
-            sources=[hit.source_uri for hit in hits],
-            orchestrator_backend=type(self).__name__,
-            channel=channel,
-            is_first_turn=is_first_turn,
-        )
+            return "I don't have an approved answer for that yet — let me get you a human.", []
+        return hits[0].chunk_text, [hit.source_uri for hit in hits]
 
 
-class ADKSchedulerOrchestrator:
-    """Real: Redactor -> GuardModel run just as deterministically as in
-    FakeSchedulerOrchestrator (see the module docstring — the Guard never
-    enters the agent loop). Two google.adk LlmAgents run after it:
+class ADKSchedulerOrchestrator(_Orchestrator):
+    """Real: the same pipeline as the Fake (Redactor -> Guard -> intent agent
+    -> route -> Post-Guard), with Gemini behind the Guard and the intent
+    agent (both injected), and a google.adk LlmAgent composing FAQ answers
+    from the already retrieved chunks — it never invents data outside them
+    (explicit instruction below).
 
-    - FAQ: composes an answer from the already retrieved chunks — it never
-      invents data outside them (explicit instruction below).
-    - Booking (ADR-033): a new-booking request goes to an agent whose tools
-      are the FastMCP server's, reached over the MCP protocol (McpToolset,
-      Streamable HTTP on loopback). The deterministic gates still run first:
-      emergencies, cancel/reschedule (ADR-025) and missing callback numbers
-      never reach the agent. Consent and idempotency are enforced inside the
-      tools. The caller hears a sentence built from the TOOL RESULTS, not
-      the model's prose. If the agent fails, the deterministic path books
-      instead — safe, because the same patient + reason is the same ledger
-      key (ADR-029), so it cannot double-book.
-
-    The Post-Guard runs the same way for all three branches, via _finalize()."""
-
-    _BOOKING_INSTRUCTION = (
-        "You schedule dental appointments for the caller. The caller's identity "
-        "is handled by the tools: never ask for, repeat or mention phone numbers "
-        "or personal details. Steps: (1) call book_appointment exactly once, "
-        "with the appointment_reason that best matches the caller's request "
-        "('general' if none fits). (2) If its status is 'booked', call "
-        "send_appointment_confirmation_sms with the returned confirmation_id. "
-        "(3) If its status is in_progress, unavailable, need_callback or "
-        "missing_call_context, call escalate_to_human with a short reason. Then "
-        "reply with the single word DONE. Never give clinical advice."
-    )
+    Until ADR-038 a Gemini booking agent called the FastMCP tools over MCP
+    (ADR-033). Now the intent agent decides the action on every turn and the
+    booking dialog's code decides identity, record and time; the MCP tools
+    are still served for other MCP clients."""
 
     # Same value in Runner(app_name=...) and create_session_sync(app_name=...):
     # if they differ, ADK cannot find the session.
@@ -375,7 +443,10 @@ class ADKSchedulerOrchestrator:
         model: str = "gemini-3.8-flash",  # overridden in production by settings.model_scheduler
         top_k: int = 3,
         fallback_model: str | None = None,  # INC-123, settings.model_scheduler_fallback
-        mcp_server_url: str | None = None,  # ADR-033; None = no booking agent (deterministic booking)
+        patients: PatientDirectory | None = None,  # ADR-038
+        slots: SlotFinder | None = None,  # ADR-038
+        intent_router: IntentRouter | None = None,  # ADR-038: Gemini decides the action
+        identity: IdentityExtractor | None = None,  # ADR-038: Cloud DLP extracts name + DOB
     ) -> None:
         # Deferred import: google-adk is not loaded if this class is unused
         # (see get_orchestrator() below). API verified against ADK Python 2.x:
@@ -385,20 +456,16 @@ class ADKSchedulerOrchestrator:
         from google.adk.runners import Runner
         from google.adk.sessions import InMemorySessionService
 
-        self._redactor = redactor
-        self._guard = guard
-        self._embedder = embedder
-        self._writer = writer
-        self._booking_writer = booking_writer
-        self._consent_gate = consent_gate
-        self._post_guard = post_guard
-        self._top_k = top_k
+        self._setup(
+            redactor=redactor, guard=guard, embedder=embedder, writer=writer, booking_writer=booking_writer,
+            consent_gate=consent_gate, post_guard=post_guard, top_k=top_k, patients=patients, slots=slots,
+            intent_router=intent_router, identity=identity,
+        )
 
         # INC-123: one agent + runner per pinned model, tried in order. The
         # LlmAgent's model is fixed at construction, so the warm fallback is
         # a second, already-built runner rather than a model swap mid-turn.
         self._session_service = InMemorySessionService()
-        self._mcp_server_url = mcp_server_url
         self._models = [model] + ([fallback_model] if fallback_model and fallback_model != model else [])
         self._runners: list[tuple[str, object]] = []
         for model_name in self._models:
@@ -410,107 +477,6 @@ class ADKSchedulerOrchestrator:
             )
             runner = Runner(agent=agent, app_name=self._APP_NAME, session_service=self._session_service)
             self._runners.append((model_name, runner))
-
-    async def _run_booking_agent_async(
-        self, model_name: str, practice_id: str, caller_phone_number: str, caller_text: str
-    ) -> tuple[dict, bool]:
-        """One booking-agent run over MCP. Returns (book_appointment's
-        structured result, whether the SMS tool reported sent). Raises if the
-        model never produced a usable book_appointment result, so the caller
-        moves down the fallback chain.
-
-        The toolset, agent and runner are built PER TURN and closed at the
-        end: the caller's identity travels as static headers on this turn's
-        MCP connection only (never in the prompt), and no MCP session is
-        shared between callers or event loops."""
-        import uuid
-
-        from google.adk.agents import LlmAgent
-        from google.adk.runners import Runner
-        from google.adk.tools.mcp_tool.mcp_session_manager import StreamableHTTPConnectionParams
-        from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
-        from google.genai import types
-
-        from src.mcp_server.server import CALLER_PHONE_HEADER, PRACTICE_HEADER
-
-        toolset = McpToolset(
-            connection_params=StreamableHTTPConnectionParams(
-                url=self._mcp_server_url,
-                headers={PRACTICE_HEADER: practice_id, CALLER_PHONE_HEADER: caller_phone_number},
-                timeout=5.0,
-            ),
-            tool_filter=["book_appointment", "send_appointment_confirmation_sms", "escalate_to_human"],
-        )
-        try:
-            agent = LlmAgent(
-                name="booking_agent",
-                model=model_name,
-                description="Books appointments through the practice's MCP tools.",
-                instruction=self._BOOKING_INSTRUCTION,
-                tools=[toolset],
-            )
-            runner = Runner(agent=agent, app_name=self._APP_NAME, session_service=self._session_service)
-            session_id = f"booking-{uuid.uuid4()}"
-            await self._session_service.create_session(
-                app_name=self._APP_NAME, user_id=practice_id, session_id=session_id
-            )
-            message = types.Content(role="user", parts=[types.Part(text=f"Caller request: {caller_text}")])
-
-            booking: dict | None = None
-            sms_sent = False
-            async for event in runner.run_async(user_id=practice_id, session_id=session_id, new_message=message):
-                if getattr(event, "usage_metadata", None) is not None:
-                    record_usage_from_response(model_name, event, prompt_text=caller_text, output_text="")
-                for response in event.get_function_responses() or []:
-                    payload = (response.response or {}).get("structuredContent") or {}
-                    if response.name == "book_appointment" and payload.get("status"):
-                        booking = payload
-                    elif response.name == "send_appointment_confirmation_sms":
-                        sms_sent = bool(payload.get("sent"))
-            if booking is None:
-                raise ValueError("booking agent produced no book_appointment result")
-            return booking, sms_sent
-        finally:
-            try:
-                await toolset.close()
-            except Exception:  # noqa: BLE001 — closing must never fail the turn
-                logger.warning("Could not close the MCP toolset cleanly", exc_info=True)
-
-    def _book_with_agent(
-        self, practice_id: str, caller_phone_number: str, caller_text: str
-    ) -> tuple[str, str | None, bool, str]:
-        """ADR-033 + ADR-030: booking agent on the pinned primary, then on the
-        pinned fallback, then the deterministic path. Every step down is a
-        recorded model_fallback (component=booking_agent). Returns (text,
-        confirmation_id, sms_sent, path) — path is who actually booked:
-        "mcp_agent" or "deterministic"."""
-        import asyncio
-
-        from src.booking.policy import BookingOutcome
-
-        for index, model_name in enumerate(self._models):
-            try:
-                booking, sms_sent = asyncio.run(
-                    self._run_booking_agent_async(model_name, practice_id, caller_phone_number, caller_text)
-                )
-                if booking["status"] not in ("booked", "already_booked", "in_progress", "unavailable", "need_callback"):
-                    raise ValueError(f"unusable booking status: {booking['status']}")
-                outcome = BookingOutcome(
-                    status=booking["status"], reason=booking.get("reason", "general"),
-                    confirmation_id=booking.get("confirmation_id"),
-                )
-                return booking_response_text(outcome, sms_sent), outcome.confirmation_id, sms_sent, "mcp_agent"
-            except Exception as exc:  # noqa: BLE001 — any failure moves down the chain
-                next_model = self._models[index + 1] if index + 1 < len(self._models) else DETERMINISTIC
-                record_fallback(component="booking_agent", from_model=model_name, to_model=next_model, error=exc)
-        text, confirmation_id, sms_sent = _deterministic_book(
-            practice_id=practice_id,
-            caller_text=caller_text,
-            caller_phone_number=caller_phone_number,
-            booking_writer=self._booking_writer,
-            consent_gate=self._consent_gate,
-        )
-        return text, confirmation_id, sms_sent, "deterministic"
 
     def _run_faq_agent(self, model_name: str, runner, practice_id: str, prompt: str) -> str:
         """One ADK run. Raises on error or on an empty final answer, so the
@@ -558,88 +524,14 @@ class ADKSchedulerOrchestrator:
                 record_fallback(component="scheduler", from_model=model_name, to_model=next_model, error=exc)
         return "Let me get you a human for that."
 
-    def handle_turn(
-        self,
-        practice_id: str,
-        caller_text: str,
-        caller_phone_number: str | None = None,
-        channel: Literal["voice", "sms"] = "voice",
-        is_first_turn: bool = True,
-    ) -> TurnResult:
-        redacted = self._redactor.redact(caller_text)
-        decision = self._guard.classify(redacted)
-
-        if decision.emergency:
-            return _finalize(
-                post_guard=self._post_guard,
-                redacted_text=redacted,
-                route="emergency",
-                reason=decision.reason,
-                raw_response_text=(
-                    "I'm connecting you with a member of our clinical team right now. "
-                    "Please stay on the line."
-                ),
-                sources=[],
-                orchestrator_backend=type(self).__name__,
-                channel=channel,
-                is_first_turn=is_first_turn,
-            )
-
-        if decision.route == "booking":
-            action = classify_booking_action(redacted)
-            if action == "book" and caller_phone_number and self._mcp_server_url:
-                # ADR-033: only a new booking WITH a callback number reaches
-                # the MCP booking agent; every other case stays deterministic.
-                response_text, confirmation_id, sms_sent, booking_path = self._book_with_agent(
-                    practice_id, caller_phone_number, redacted
-                )
-            else:
-                response_text, confirmation_id, sms_sent, action = _handle_booking(
-                    practice_id=practice_id,
-                    caller_text=redacted,
-                    caller_phone_number=caller_phone_number,
-                    booking_writer=self._booking_writer,
-                    consent_gate=self._consent_gate,
-                )
-                booking_path = "deterministic"
-            return _finalize(
-                post_guard=self._post_guard,
-                redacted_text=redacted,
-                route="booking",
-                reason=f"{decision.reason}; booking_action={action}; booking_path={booking_path}",
-                raw_response_text=response_text,
-                sources=[],
-                orchestrator_backend=type(self).__name__,
-                channel=channel,
-                is_first_turn=is_first_turn,
-                booking_confirmation_id=confirmation_id,
-                sms_sent=sms_sent,
-                booking_outcome=_booking_outcome(action, confirmation_id),
-                booking_path=booking_path if action == "book" else None,
-            )
-
+    def _answer_faq(self, practice_id: str, redacted: str) -> tuple[str, list[str]]:
         [query_embedding] = self._embedder.embed([redacted])
         hits = self._writer.search(practice_id, query_embedding, self._top_k)
         if not hits:
-            response_text = "I don't have an approved answer for that yet — let me get you a human."
-            sources: list[str] = []
-        else:
-            context = "\n".join(f"- {hit.chunk_text} (source: {hit.source_uri})" for hit in hits)
-            prompt = f"Caller question: {redacted}\n\nApproved practice information:\n{context}"
-            response_text = self._compose_faq_answer(practice_id, prompt)
-            sources = [hit.source_uri for hit in hits]
-
-        return _finalize(
-            post_guard=self._post_guard,
-            redacted_text=redacted,
-            route="faq",
-            reason=decision.reason,
-            raw_response_text=response_text,
-            sources=sources,
-            orchestrator_backend=type(self).__name__,
-            channel=channel,
-            is_first_turn=is_first_turn,
-        )
+            return "I don't have an approved answer for that yet — let me get you a human.", []
+        context = "\n".join(f"- {hit.chunk_text} (source: {hit.source_uri})" for hit in hits)
+        prompt = f"Caller question: {redacted}\n\nApproved practice information:\n{context}"
+        return self._compose_faq_answer(practice_id, prompt), [hit.source_uri for hit in hits]
 
 
 def get_orchestrator(
@@ -651,9 +543,17 @@ def get_orchestrator(
     booking_writer: BookingWriter,
     consent_gate: ConsentGate,
     post_guard: PostGuard,
+    patients: PatientDirectory | None = None,
+    slots: SlotFinder | None = None,
+    intent_router: IntentRouter | None = None,
+    identity: IdentityExtractor | None = None,
 ) -> SchedulerOrchestrator:
     """Factory: real only if a project_id is configured, same
-    is_configured_for_gcp pattern used in get_redactor/get_guard/get_embedder/get_writer."""
+    is_configured_for_gcp pattern used in get_redactor/get_guard/get_embedder/get_writer.
+    `patients` and `slots` come from get_patient_directory / get_slot_finder
+    (BigQuery registry on GCP, demo calendar until a real PMS schedule);
+    `intent_router` from get_intent_router (Gemini on GCP); `identity` from
+    get_identity_extractor (Cloud DLP on GCP)."""
     if settings.is_configured_for_gcp:
         return ADKSchedulerOrchestrator(
             redactor,
@@ -665,6 +565,12 @@ def get_orchestrator(
             post_guard,
             model=settings.model_scheduler,  # MODEL_SCHEDULER pin, not the constructor default
             fallback_model=settings.model_scheduler_fallback,
-            mcp_server_url=settings.mcp_server_url if settings.booking_agent_enabled else None,
+            patients=patients,
+            slots=slots,
+            intent_router=intent_router,
+            identity=identity,
         )
-    return FakeSchedulerOrchestrator(redactor, guard, embedder, writer, booking_writer, consent_gate, post_guard)
+    return FakeSchedulerOrchestrator(
+        redactor, guard, embedder, writer, booking_writer, consent_gate, post_guard,
+        patients=patients, slots=slots, intent_router=intent_router, identity=identity,
+    )

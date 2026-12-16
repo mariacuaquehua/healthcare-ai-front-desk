@@ -41,21 +41,25 @@ count toward latency.
 ## What each partial measurement cannot claim
 
 - **Containment overstates.** It only sees handoffs the app itself
-  decides. In this build every confirmed booking also says "a staff member
-  will confirm the exact time" (no slot-finding, KNOWN_GAPS §2), and
-  callers hanging up or asking for a person in their own words are not
-  detected. Real containment needs the call's end state from telephony.
+  decides: emergencies, the per-call budget, a request for a person
+  outside a booking (`route: "handoff"`), and booking dialogs that ended
+  without a confirmation (not found, ambiguous, inactive, caller exit...).
+  Cancel and reschedule handoffs (`handoff_cancel` / `handoff_reschedule`)
+  and callers who simply hang up are not counted. Real containment needs
+  the call's end state from telephony.
 - **Booking completion is "confirmation issued", not the PRD's definition.**
   The PRD counts appointments written to the PMS with no human touch. Here
-  a confirmation comes from the FakeBookingWriter on GCP (the real PMS is
-  out of scope), and, as above, staff still confirm the time. So the
-  honest reading of this build's booking completion is an upper bound,
-  and the "no human touch" share is 0% by design until slot-finding and PMS
-  write-back exist. The number is still useful for INC-123: a drop in it
-  is a regression, whatever its absolute level.
-- **Booking completion only sees calls routed to booking.** A Guard that
-  misroutes "I'd like a cleaning appointment" to FAQ removes the call from
-  both sides of the ratio (KNOWN_GAPS §3).
+  the caller is identified against the `patients` registry and books a
+  time from a demo calendar (ADR-038), but the confirmation comes from the
+  FakeBookingWriter on GCP (the real PMS is out of scope). So the honest
+  reading of this build's booking completion is an upper bound until PMS
+  write-back exists. The number is still useful for INC-123: a drop in it
+  is a regression, whatever its absolute level. A booking call is now
+  several turns; `booking_step` on each turn shows where calls stop
+  (identification, offers, or the write).
+- **Booking completion only sees calls the intent agent routed to
+  booking.** One that hears "I'd like a cleaning appointment" as a question
+  removes the call from both sides of the ratio (KNOWN_GAPS §3).
 - **Emergency share has no after-hours split.** The baseline is a share of
   after-hours calls; the app has no practice hours, so the script reports
   it over all calls. The share itself is a volume number, not a quality
@@ -79,3 +83,4 @@ count toward latency.
 | Latency | `turn_latency_p95` — p95 over `latency_p95_alert_ms` in 5 min |
 | Cost | `turn_cost_anomaly` (per turn), `call_budget_exceeded` (per call), `turn_volume_spike` |
 | Model health | `model_fallbacks` |
+| Booking integrity (INC-104) | `booking_ledger_stuck` — any `complete_failed` or `stale_pending` ledger token in 5 min; resolved by hand (RUNBOOK §7.1) |

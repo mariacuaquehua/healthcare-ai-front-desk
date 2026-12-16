@@ -3,6 +3,8 @@
 # Real variable values (project id, alert email). Only the .example is committed.
 terraform.tfvars
 *.auto.tfvars
+# Backend settings (state bucket name holds the project id). Only the .example is committed.
+backend.hcl
 # State and plans contain resource IDs, service account emails and any
 # sensitive attribute in plain text: never commit them.
 *.tfstate

@@ -143,13 +143,10 @@ resource "google_cloud_run_v2_service" "app" {
         name  = "CALL_SESSION_IDLE_MINUTES"
         value = tostring(var.call_session_idle_minutes)
       }
-      # ADR-033: kill switch for the MCP booking agent. false = booking runs
-      # on the deterministic path (same ledger, same wording). The agent
-      # reaches the MCP server on loopback (MCP_SERVER_URL default,
-      # http://127.0.0.1:8080/mcp/), so no URL is set here.
+      # ADR-038: the demo calendar's time zone (slots are spoken in it).
       env {
-        name  = "BOOKING_AGENT_ENABLED"
-        value = tostring(var.booking_agent_enabled)
+        name  = "PRACTICE_TIMEZONE"
+        value = var.practice_timezone
       }
 
       ports {

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from src.agents.scheduler_agent import TurnResult
 from src.app import main
 from src.app.call_session import CALL_BUDGET_HANDOFF_TEXT, CallSessionStore, budget_exceeded, call_ref
+from tests.booking_helpers import book_through_dialog
 
 client = TestClient(main.app)
 
@@ -152,7 +153,7 @@ class _SpyOrchestrator:
         self.calls = 0
         self.first_turn_flags = []
 
-    def handle_turn(self, practice_id, caller_text, caller_phone_number, *, channel, is_first_turn):
+    def handle_turn(self, practice_id, caller_text, caller_phone_number, *, channel, is_first_turn, call_state=None):
         self.calls += 1
         self.first_turn_flags.append(is_first_turn)
         return TurnResult(
@@ -212,23 +213,24 @@ def test_only_the_first_turn_of_a_call_is_a_first_turn():
 
 
 def test_booking_outcome_and_path_per_turn():
-    booked = _turn("I would like to book a cleaning", phone="+15550303030").json()
-    no_phone = _turn("I would like to book a cleaning").json()
+    dialog = book_through_dialog(TestClient(main.app), call_id="CA-outcome-per-turn", phone="+15550303030")
     cancel = _turn("I need to cancel my appointment", phone="+15550303030").json()
     faq = _turn("what are your hours?").json()
-    assert (booked["booking_outcome"], booked["booking_path"]) == ("completed", "deterministic")
-    assert no_phone["booking_outcome"] == "not_completed"  # need_callback: no confirmation
+    assert [r["booking_outcome"] for r in dialog] == ["not_completed"] * 3 + ["completed"]
+    assert {r["booking_path"] for r in dialog} == {"dialog"}
     assert cancel["booking_outcome"] is None and faq["booking_outcome"] is None
 
 
 def test_a_call_that_needs_two_tries_counts_as_one_completed_call(caplog):
-    """The goal is completed CALLS: a caller who first forgets the callback
-    number and then books is a success, not one failure plus one success."""
+    """The goal is completed CALLS: a caller who first gives a name the
+    registry does not know, retries and books is a success, not one failure
+    plus one success. A caller who gives up counts once, as attempted."""
     with caplog.at_level(logging.INFO, logger="healthcare_ai_front_desk"):
-        _turn("I would like to book a cleaning", call_id="CA-two-tries")
-        _turn("I would like to book a cleaning", phone="+15550606060", call_id="CA-two-tries")
-        _turn("thanks, bye", phone="+15550606060", call_id="CA-two-tries")
+        for text in ("I would like to book a cleaning", "Ana Lopes", "March 14, 1990",
+                     "Ana Lopez", "March 14, 1990", "the first one", "thanks, bye"):
+            _turn(text, phone="+15550606060", call_id="CA-two-tries")
         _turn("I would like to book a checkup", call_id="CA-gave-up")
+        _turn("connect me with a person", call_id="CA-gave-up")
 
     milestones = [(m["call_ref"], m["milestone"]) for m in _events(caplog, "call_booking_milestone")]
     two_tries, gave_up = call_ref("demo-practice", "CA-two-tries"), call_ref("demo-practice", "CA-gave-up")
@@ -239,6 +241,8 @@ def test_a_call_that_needs_two_tries_counts_as_one_completed_call(caplog):
 def test_repeat_booking_counts_as_completed():
     """already_booked returns the existing confirmation: the caller has an
     appointment, so it must not look like a completion failure."""
-    first = _turn("I would like to book a checkup", phone="+15550404040").json()
-    repeat = _turn("I would like to book a checkup", phone="+15550404040").json()
+    client = TestClient(main.app)
+    first = book_through_dialog(client, call_id="CA-repeat-1", request="I would like to book a checkup")[-1]
+    repeat = book_through_dialog(client, call_id="CA-repeat-2", request="I would like to book a checkup")[-1]
+    assert repeat["booking_step"] == "already_booked"
     assert first["booking_outcome"] == repeat["booking_outcome"] == "completed"

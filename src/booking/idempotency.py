@@ -23,8 +23,8 @@ outcome=stale_pending (a retry found a pending token older than the
 in-flight threshold); both feed an alert, and docs/RUNBOOK.md §7.1 says how
 a person resolves it (check the PMS, then mark completed or failed).
 
-Dedupe window: the booking token is patient + reason (see
-scheduler_agent.booking_idempotency_key), so the ledger also enforces "one
+Dedupe window: the booking token is identified patient + reason (see
+policy.patient_booking_key, ADR-038), so the ledger also enforces "one
 open appointment per patient per reason". A completed entry older than
 `dedupe_window_days` can be claimed again — otherwise a patient could never
 book their next cleaning.

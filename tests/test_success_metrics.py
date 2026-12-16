@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from scripts.success_metrics import compute, load_entries, main, render
 from src.app import main as app_main
+from tests.booking_helpers import book_through_dialog
 
 
 def _turn(ref, route, latency=500.0, spent=0.01, sources=1):
@@ -77,11 +78,7 @@ def test_app_telemetry_feeds_the_script(caplog):
     """End to end: the fields the script reads are the ones the app logs."""
     client = TestClient(app_main.app)
     with caplog.at_level(logging.INFO, logger="healthcare_ai_front_desk"):
-        first = client.post("/agents/turn", json={"practice_id": "demo-practice", "caller_text": "I would like to book a cleaning"}).json()
-        client.post("/agents/turn", json={
-            "practice_id": "demo-practice", "caller_text": "I would like to book a cleaning",
-            "caller_phone_number": "+15550707070", "call_id": first["call_id"],
-        })
+        book_through_dialog(client, call_id="CA-metrics-e2e", phone="+15550707070")
     entries = [r.fields for r in caplog.records if hasattr(r, "fields")]
     m = compute(entries)
     assert m.calls == 1 and m.booking_calls == 1 and m.booking_completion == 1.0

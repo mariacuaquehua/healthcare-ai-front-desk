@@ -37,6 +37,8 @@ fastmcp>=3.0,<4.0  # Phase 6: MCP Server Layer (src/mcp_server/server.py).
                    # imported by src/app/main.py.
 
 jinja2>=3.1.4  # Phase 8: web simulator (src/app/templates/simulator.html, GET /simulator)
+tzdata>=2024.1  # ADR-038: the practice's time zone for appointment slots (zoneinfo).
+                # Slim images may lack system zone data; this package supplies it.
 
 # --- Later phases ---
 # google-cloud-monitoring==2.27.0  # Phase 9: custom metrics (CloudMonitoringMetricsSink,

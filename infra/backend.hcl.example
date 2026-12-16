@@ -1,0 +1,4 @@
+# Copy to infra/backend.hcl (gitignored) and set your bucket, then:
+#   terraform -chdir=infra init -backend-config=backend.hcl
+# The bucket is created once by hand: infra/README.md, "Remote state".
+bucket = "<PROJECT_ID>-tfstate"

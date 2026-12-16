@@ -159,8 +159,17 @@ def _orchestrator_dependency(
     consent_gate: ConsentGate = Depends(_consent_gate_dependency),
     post_guard: PostGuard = Depends(_post_guard_dependency),
 ) -> SchedulerOrchestrator:
+    from src.agents.intent_router import get_intent_router
+    from src.booking.availability import get_slot_finder
+    from src.booking.identity import get_identity_extractor
+    from src.booking.patients import get_patient_directory
+
     return get_orchestrator(
-        current_settings, redactor, guard, embedder, writer, booking_writer, consent_gate, post_guard
+        current_settings, redactor, guard, embedder, writer, booking_writer, consent_gate, post_guard,
+        patients=get_patient_directory(current_settings),
+        slots=get_slot_finder(current_settings),
+        intent_router=get_intent_router(current_settings),
+        identity=get_identity_extractor(current_settings),
     )
 
 
@@ -463,6 +472,12 @@ class TurnResponse(BaseModel):
     post_guard_violations: list[str] | None = None
     booking_outcome: str | None = None
     booking_path: str | None = None
+    # ADR-038: the booking dialog step this turn was (ask_name, offer, booked, ...).
+    booking_step: str | None = None
+    # ADR-038: what the intent agent decided (book, faq, answer, ...) and who
+    # decided it (a pinned model, or "rules" when the model chain failed).
+    intent: str | None = None
+    intent_decided_by: str | None = None
     # ADR-036: send it back on the next turn of the same call.
     call_id: str
 
@@ -559,6 +574,7 @@ def turn(
             }},
         )
         result = _budget_handoff_result(budget_cap_hit)
+        session.booking_dialog = None  # a person takes over the whole call
     else:
         result = orchestrator.handle_turn(
             body.practice_id,
@@ -567,6 +583,8 @@ def turn(
             channel=body.channel,
             # The session knows whether the call already had a turn.
             is_first_turn=body.is_first_turn and is_new_call,
+            # ADR-038: the booking dialog in progress lives in the session.
+            call_state=session,
         )
     latency_ms = (time.perf_counter() - start) * 1000
     cost = price_turn(usage, current_settings.model_prices_usd_per_mtok)
@@ -622,6 +640,10 @@ def turn(
                 # reads the per-call call_booking_milestone lines.
                 "booking_outcome": result.booking_outcome,
                 "booking_path": result.booking_path,
+                # ADR-038: dialog step label (e.g. handoff_not_found), never caller data.
+                "booking_step": result.booking_step,
+                "intent": result.intent,
+                "intent_decided_by": result.intent_decided_by,
                 # ADR-036: the call this turn belongs to, and its running totals.
                 "call_ref": session.ref,
                 "call_turns": session.turns,
@@ -633,7 +655,9 @@ def turn(
     )
     if result.route == "emergency":
         metrics.record_emergency_escalation()
-    if result.route == "booking" and body.caller_phone_number and not result.sms_sent:
+    # Only a NEW booking tries to text; the other dialog turns (ask_name,
+    # offer, ...) send nothing, so they are not consent blocks.
+    if result.booking_step == "booked" and body.caller_phone_number and not result.sms_sent:
         metrics.record_consent_blocked()
     for violation in result.post_guard_violations or []:
         metrics.record_post_guard_violation(violation)
@@ -698,9 +722,9 @@ def simulator(request: Request):
     Phase 8: web simulator. A standalone HTML page (Jinja2 + plain JS fetch,
     no build step or frontend framework) that calls /agents/turn and
     /consent/grant like any other client — it demonstrates the full pipeline
-    end to end without real telephony. Each submission is an isolated call
-    (no session state between turns yet), with is_first_turn=true only on
-    the page's first message — see the comment in the template.
+    end to end without real telephony. Each message is one turn of the
+    page's current call (ADR-036 call_id), so the multi-turn booking dialog
+    (ADR-038) runs end to end; the page names the fictional demo patient.
     """
     return _templates.TemplateResponse(request=request, name="simulator.html", context={"app_name": app.title})
 

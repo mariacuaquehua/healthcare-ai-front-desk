@@ -1,7 +1,8 @@
-"""ADR-033: the FastMCP tools, exercised over the REAL MCP protocol
-(Streamable HTTP) against the app as it is served — uvicorn on a free port,
-the server mounted at /mcp/ — with the FastMCP client. This is the same path
-the ADK booking agent uses, minus the model."""
+"""ADR-033 / ADR-038: the FastMCP tools, exercised over the REAL MCP
+protocol (Streamable HTTP) against the app as it is served — uvicorn on a
+free port, the server mounted at /mcp/ — with the FastMCP client and with
+ADK's McpToolset. Booking requires an identified patient (x-patient-id) and
+a slot that find_open_slots returned."""
 
 import asyncio
 import socket
@@ -16,7 +17,7 @@ from fastmcp.client.transports import StreamableHttpTransport
 from src.app.main import app
 from src.booking.consent import get_consent_gate
 from src.app.config import get_settings
-from src.mcp_server.server import CALLER_PHONE_HEADER, PRACTICE_HEADER
+from src.mcp_server.server import CALLER_PHONE_HEADER, PATIENT_HEADER, PRACTICE_HEADER
 
 
 def _free_port() -> int:
@@ -53,33 +54,47 @@ def _call(url: str, tool: str, args: dict, headers: dict | None = None):
 
 
 _CALLER = {PRACTICE_HEADER: "mcp-practice", CALLER_PHONE_HEADER: "+15557770000"}
+_PATIENT = {**_CALLER, PATIENT_HEADER: "pat-mcp-1"}
+_TOOLS = ["book_appointment", "escalate_to_human", "find_open_slots", "send_appointment_confirmation_sms"]
+
+
+def _first_open_slot(url: str, reason: str = "cleaning") -> str:
+    return _call(url, "find_open_slots", {"appointment_reason": reason}, _CALLER)["slots"][0]["slot_id"]
 
 
 def test_tools_are_listed_over_the_protocol(mcp_url):
-    assert set(_call(mcp_url, "__list__", {})) == {
-        "book_appointment",
-        "send_appointment_confirmation_sms",
-        "escalate_to_human",
-    }
+    assert sorted(_call(mcp_url, "__list__", {})) == _TOOLS
+
+
+def test_find_open_slots_lists_bookable_times(mcp_url):
+    result = _call(mcp_url, "find_open_slots", {"appointment_reason": "cleaning"}, _CALLER)
+    assert result["status"] == "ok" and 1 <= len(result["slots"]) <= 4
+    assert all(slot["provider"] == "hygienist" for slot in result["slots"])
 
 
 def test_booking_over_mcp_is_idempotent_per_patient_and_reason(mcp_url):
-    first = _call(mcp_url, "book_appointment", {"appointment_reason": "cleaning"}, _CALLER)
-    second = _call(mcp_url, "book_appointment", {"appointment_reason": "cleaning"}, _CALLER)
-    assert first["status"] == "booked"
+    slot_id = _first_open_slot(mcp_url)
+    first = _call(mcp_url, "book_appointment", {"appointment_reason": "cleaning", "slot_id": slot_id}, _PATIENT)
+    assert first["status"] == "booked" and first["start"]
+    # A retry (even naming another open time) returns the same booking.
+    other = _first_open_slot(mcp_url)
+    second = _call(mcp_url, "book_appointment", {"appointment_reason": "cleaning", "slot_id": other}, _PATIENT)
     assert second["status"] == "already_booked"
     assert second["confirmation_id"] == first["confirmation_id"]
 
 
-def test_tool_never_books_without_call_context(mcp_url):
-    assert _call(mcp_url, "book_appointment", {"appointment_reason": "cleaning"})["status"] == "missing_call_context"
-    no_phone = {PRACTICE_HEADER: "mcp-practice"}
-    assert _call(mcp_url, "book_appointment", {"appointment_reason": "checkup"}, no_phone)["status"] == "need_callback"
+def test_tool_never_books_without_an_identified_patient_or_an_open_slot(mcp_url):
+    slot_id = _first_open_slot(mcp_url, "checkup")
+    args = {"appointment_reason": "checkup", "slot_id": slot_id}
+    assert _call(mcp_url, "book_appointment", args)["status"] == "missing_call_context"
+    assert _call(mcp_url, "book_appointment", args, _CALLER)["status"] == "patient_not_identified"
+    invented = {"appointment_reason": "checkup", "slot_id": "dentist|2026-12-25T03:00:00-08:00"}
+    assert _call(mcp_url, "book_appointment", invented, _PATIENT)["status"] == "slot_not_open"
 
 
 def test_unknown_reason_is_rejected_by_the_schema(mcp_url):
     with pytest.raises(Exception):
-        _call(mcp_url, "book_appointment", {"appointment_reason": "book everyone"}, _CALLER)
+        _call(mcp_url, "book_appointment", {"appointment_reason": "book everyone", "slot_id": "x"}, _PATIENT)
 
 
 def test_sms_tool_enforces_consent_inside_the_tool(mcp_url):
@@ -99,70 +114,19 @@ def test_escalation_tool(mcp_url):
 
 
 def test_adk_mcp_toolset_discovers_the_tools(mcp_url):
-    """The ADK side of ADR-033, without a model: the same McpToolset config
-    the booking agent uses connects to the FastMCP server and sees exactly
-    the filtered tools."""
+    """An ADK agent can still use the tools over MCP (the client ADR-033
+    built): McpToolset connects to the FastMCP server and sees them all."""
     from google.adk.tools.mcp_tool.mcp_session_manager import StreamableHTTPConnectionParams
     from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
 
     async def run():
         toolset = McpToolset(
-            connection_params=StreamableHTTPConnectionParams(url=mcp_url, headers=_CALLER, timeout=5.0),
-            tool_filter=["book_appointment", "send_appointment_confirmation_sms", "escalate_to_human"],
+            connection_params=StreamableHTTPConnectionParams(url=mcp_url, headers=_PATIENT, timeout=5.0),
+            tool_filter=_TOOLS,
         )
         try:
             return sorted(tool.name for tool in await toolset.get_tools())
         finally:
             await toolset.close()
 
-    assert asyncio.run(run()) == ["book_appointment", "escalate_to_human", "send_appointment_confirmation_sms"]
-
-
-# --- the ADK booking agent's fallback chain (no model needed) -------------------------
-
-
-def _adk_orchestrator(run_agent):
-    from src.agents.scheduler_agent import ADKSchedulerOrchestrator
-    from src.booking.consent import InMemoryConsentGate
-    from src.booking.idempotency import InMemoryIdempotencyLedger
-    from src.booking.scheduling import FakeBookingWriter, LedgeredBookingWriter
-
-    orchestrator = ADKSchedulerOrchestrator.__new__(ADKSchedulerOrchestrator)  # no genai/ADK clients
-    orchestrator._models = ["primary", "backup"]
-    orchestrator._mcp_server_url = "http://unused/mcp/"
-    orchestrator._booking_writer = LedgeredBookingWriter(FakeBookingWriter(), InMemoryIdempotencyLedger())
-    orchestrator._consent_gate = InMemoryConsentGate()
-    orchestrator._run_booking_agent_async = run_agent
-    return orchestrator
-
-
-def test_agent_answer_is_built_from_tool_results():
-    async def agent_books(model_name, practice_id, phone, text):
-        return {"status": "booked", "reason": "cleaning", "confirmation_id": "conf-777"}, True
-
-    text, confirmation_id, sms_sent, path = _adk_orchestrator(agent_books)._book_with_agent("p1", "+15550001", "a cleaning")
-    assert confirmation_id == "conf-777" and sms_sent is True and path == "mcp_agent"
-    assert "confirmation conf-777" in text and "you won't receive one" in text
-
-
-def test_agent_failure_falls_back_to_deterministic_booking():
-    from src.observability.fallbacks import DETERMINISTIC, start_turn_fallbacks
-
-    events = start_turn_fallbacks()
-
-    async def agent_down(model_name, practice_id, phone, text):
-        raise RuntimeError(f"{model_name} unavailable")
-
-    text, confirmation_id, _, path = _adk_orchestrator(agent_down)._book_with_agent("p1", "+15550001", "I need a cleaning")
-    assert confirmation_id is not None and "booked" in text
-    assert path == "deterministic"  # telemetry reports who really booked
-    assert [(e.component, e.to_model) for e in events] == [("booking_agent", "backup"), ("booking_agent", DETERMINISTIC)]
-
-
-def test_agent_that_skips_the_booking_tool_counts_as_failure():
-    async def agent_rambles(model_name, practice_id, phone, text):
-        return {"status": "missing_call_context"}, False
-
-    text, confirmation_id, _, _ = _adk_orchestrator(agent_rambles)._book_with_agent("p1", "+15550001", "a checkup")
-    # Fell through to the deterministic path, which booked under the same rules.
-    assert confirmation_id is not None
+    assert asyncio.run(run()) == _TOOLS

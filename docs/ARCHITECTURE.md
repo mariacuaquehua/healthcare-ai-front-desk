@@ -19,7 +19,7 @@ against, not a generic "best practices" checklist.
 
 | Incident | Failure mode | What closes it here |
 |---|---|---|
-| INC-104 | Double-booking from a retried request | Idempotency token (patient + appointment reason) claimed in the `idempotency_ledger` BigQuery table before every PMS write, so it survives restarts and is shared across instances (`src/booking/idempotency.py`, `src/booking/scheduling.py`, ADR-029) |
+| INC-104 | Double-booking from a retried request | Idempotency token (patient + appointment reason) claimed in the `idempotency_ledger` BigQuery table before every PMS write, so it survives restarts and is shared across instances (`src/booking/idempotency.py`, `src/booking/scheduling.py`, ADR-029). A token stuck `pending` alerts and is resolved by a person, never re-claimed. Verified on GCP, including concurrent retries |
 | INC-117 | Emergency language was minimized/reassured instead of escalated | Guard Router emergency lexicon forces `route="emergency"` + Post-Guard blocks any reassurance language on the way out, no matter what generated it (`src/guards/guard_model.py`, `src/guards/post_guard.py`) |
 | INC-123 | A silent model upgrade changed behavior in production | Explicit version pins (`gemini-3.8-flash`, `gemini-3.5-flash-lite`, `text-embedding-005`), never `latest` — plus a pinned fallback model per role and a `model_fallback` metric and alert, so a retired pin is visible (`src/guards/model_chain.py`, ADR-030), and tracked retirement dates, since the original `gemini-2.5-*` pins were retired (ADR-022) |
 | INC-131 | Daily-batched telemetry hid a cost/latency spike until it was too late | Every turn writes one `turn_telemetry` log line with its latency and estimated cost, never aggregated first; log-based metrics alert on p95 latency, cost per turn and turn volume, and `/agents/turn` is rate limited in the app (`src/observability/cost.py`, `src/app/rate_limit.py`, `infra/monitoring.tf`, ADR-028) |
@@ -105,7 +105,7 @@ eleven build phases: `Redactor`/`CloudDLPRedactor`, `GuardModel`/
 | ADR-014 | Post-Guard is a single mandatory exit point (`_finalize()`) every route must pass through — no branch can return text directly |
 | ADR-015 | Open Dental chosen as the one real PMS integration (public, documented API); gated by its own `is_configured_for_open_dental`, independent of GCP config |
 | ADR-016 | Cloud Monitoring's activation gate is a standalone, explicit boolean — *not* derived from `is_configured_for_gcp` like every other Real backend — because the user had confirmed budget coverage for DLP and Vertex AI specifically, but not yet for Monitoring |
-| ADR-017 | Eval harness always runs the Fake orchestrator in CI (deterministic, free, on every push); the real Vertex AI LLM judge is a separate nightly job. Running the harness for real surfaced two genuine bugs (see `KNOWN_GAPS.md` history) |
+| ADR-017 | Eval harness always runs the Fake orchestrator in CI (deterministic, free, on every push); the real Vertex AI LLM judge belongs in a separate nightly job (not built yet — KNOWN_GAPS §7). Running the harness for real surfaced two genuine bugs (see `KNOWN_GAPS.md` history) |
 | ADR-018 | Closed the IAM gap ADR-017 found: `bigquery.dataEditor` moved from project-scoped to dataset-scoped (`practice_brain` only); `bigquery.jobUser` stays project-scoped because BigQuery's IAM model has no dataset-scoped variant of it and it grants no row-level read access by itself |
 | ADR-019 | Documentation close-out: README and `docs/` added to the repository itself |
 | ADR-020 | **Written, disabled by default, never applied**: Load Balancer + Cloud Armor edge in `infra/network.tf`, behind `enable_public_edge = false`. The internal-LB-only Cloud Run ingress is not wired yet; enable it with the telephony integration, following the checklist at the top of the file |
@@ -121,10 +121,12 @@ eleven build phases: `Redactor`/`CloudDLPRedactor`, `GuardModel`/
 | ADR-030 | INC-123: pinned primary → pinned fallback model → deterministic path, every step logged as `model_fallback` and alerted on |
 | ADR-031 | Coverage Check moved out of the MVP; agreed design kept in the PRD's Post-MVP Roadmap |
 | ADR-032 | CI (pytest, Launch Gate, terraform fmt/validate) built before remote state and WIF, which only CD needs |
-| ADR-033 | FastMCP server mounted at `/mcp/`; the ADK booking agent calls its tools over MCP (loopback Streamable HTTP), caller identity in per-turn headers, never in the prompt; deterministic fallback; `BOOKING_AGENT_ENABLED` kill switch |
+| ADR-033 | FastMCP server mounted at `/mcp/`; the ADK booking agent calls its tools over MCP (loopback Streamable HTTP), caller identity in per-turn headers, never in the prompt; deterministic fallback. **Partly superseded by ADR-038**: the agent and its kill switch are gone from `/agents/turn`; the MCP tools remain |
 | ADR-034 | Practice Brain ingestion reads only `approved/` in the GCS bucket; approval = copy from `staging/`; access limited to `approved/` by an IAM condition, checked by the Launch Gate |
 | ADR-035 | Weekly ingest Cloud Run Job (Mondays 06:00 America/Los_Angeles, Cloud Scheduler) under the `ingestion_pipeline` account; ingests and promotes the newest approved version per practice (never an empty one), skips what is already live, capped per run; rollback = remove from `approved/` + promote the previous version; the app has no Cloud Storage access |
 | ADR-036 | One session per call (`call_id`, server-issued if the client has none). INC-131: per-call budget (spend + turns, human handoff with no model call). INC-123: share of booking CALLS that completed, alerting only above a minimum number of calls (PromQL) |
+| ADR-037 | Terraform state in GCS (`backend "gcs"`, bucket name in a gitignored `infra/backend.hcl`); the bucket is created once with `gcloud`, outside Terraform, so a `destroy` can never delete its own state. First step of CD |
+| ADR-038 | Booking identifies the caller first: multi-turn dialog (name → DOB → BigQuery `patients` registry, hash only → offer 2 times → book via the ledger keyed by `patient_id` + reason). Two model calls per turn: the Guard (safety) and an intent agent that decides the action, reason and slot choice, knowing the dialog stage. Cloud DLP extracts name and DOB; no generative model sees them. New callers go to staff |
 
 ## Security & compliance posture
 

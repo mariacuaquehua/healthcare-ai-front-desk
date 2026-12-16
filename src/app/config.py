@@ -92,13 +92,10 @@ class Settings(BaseSettings):
     # as stale_pending and alerted on. Never re-claimed automatically.
     booking_pending_stale_minutes: int = 10
 
-    # ADR-033: the ADK booking agent calls the FastMCP tools served by this
-    # same app at /mcp/ (loopback, same container). The trailing slash
-    # matters: /mcp would redirect. booking_agent_enabled=False is the kill
-    # switch: booking falls back to the deterministic path (same ledger, same
-    # wording) without a code change.
-    mcp_server_url: str = "http://127.0.0.1:8080/mcp/"
-    booking_agent_enabled: bool = True
+    # ADR-038: the booking dialog offers open times in the practice's time
+    # zone, from tomorrow up to booking_horizon_days ahead (src/booking/availability.py).
+    practice_timezone: str = "America/Los_Angeles"
+    booking_horizon_days: int = 14
 
     # ADR-035: the weekly ingest job (src/rag/ingest_job.py) stops after this
     # many new versions in one run — a cap on embeddings spend if a bulk copy

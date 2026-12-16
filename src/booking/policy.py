@@ -1,18 +1,19 @@
 """
 Booking policy shared by every booking path.
 
-Two callers book appointments: the deterministic booking branch in
-src/agents/scheduler_agent.py (the Fake orchestrator, and the ADK
-orchestrator's fallback) and the `book_appointment` MCP tool
-(src/mcp_server/server.py) that the ADK booking agent calls over the
-protocol. Both MUST apply the same rules, so the rules live here, once:
+Two callers book appointments: the booking dialog (src/booking/dialog.py,
+used by /agents/turn) and the `book_appointment` MCP tool
+(src/mcp_server/server.py). Both MUST apply the same rules, so the rules
+live here, once:
 
 - the appointment reason (PRD: "appointment purpose", minimum-necessary),
-- the INC-104 idempotency key — patient + reason, never per call (ADR-029),
-- what happens without a callback number, a pending token, or a down ledger,
-- and the exact sentence the caller hears. The caller is told what the
-  ledger and PMS actually returned, never what a model thinks happened
-  (Quality Bar: "confirmed back to the caller").
+- the INC-104 idempotency key — identified PATIENT + reason, never per call
+  (ADR-029; since ADR-038 the patient is a registry record, not the phone),
+- the write itself: a ledger-backed write for one open slot, and what each
+  failure means (slot taken, token pending, ledger down, PMS error).
+
+The caller is told what the ledger and PMS actually returned, never what a
+model thinks happened (Quality Bar: "confirmed back to the caller").
 """
 
 from __future__ import annotations
@@ -23,7 +24,14 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
-from src.booking.scheduling import BookingInProgress, BookingLedgerUnavailable, BookingWriter
+from src.booking.availability import Slot
+from src.booking.scheduling import (
+    AppointmentConfirmation,
+    BookingInProgress,
+    BookingLedgerUnavailable,
+    BookingWriter,
+    SlotTaken,
+)
 
 logger = logging.getLogger("healthcare_ai_front_desk.booking")
 
@@ -47,6 +55,19 @@ AppointmentReason = Literal[
     "cleaning", "tooth_pain", "filling", "extraction", "crown", "whitening", "checkup", "consultation", "general"
 ]
 
+# How the reason is said to the caller ("a cleaning", "a visit for tooth pain").
+_SPOKEN_REASON = {
+    "cleaning": "a cleaning",
+    "tooth_pain": "a visit for tooth pain",
+    "filling": "a filling",
+    "extraction": "an extraction",
+    "crown": "a crown appointment",
+    "whitening": "a whitening appointment",
+    "checkup": "a checkup",
+    "consultation": "a consultation",
+    "general": "an appointment",
+}
+
 
 def classify_appointment_reason(text: str) -> str:
     for reason, pattern in _REASON_PATTERNS:
@@ -61,67 +82,71 @@ def normalize_reason(reason: str | None) -> str:
     return reason if reason in APPOINTMENT_REASONS else "general"
 
 
-def booking_idempotency_key(practice_id: str, caller_phone_number: str, reason: str) -> str:
+def spoken_reason(reason: str) -> str:
+    return _SPOKEN_REASON.get(reason, "an appointment")
+
+
+def patient_booking_key(practice_id: str, patient_id: str, reason: str) -> str:
     """INC-104 key, decided with the product owner: one open appointment per
     PATIENT per REASON, not per call — a patient never needs two separate
     bookings to have the same molar checked, and a retry of the same request
-    must not create a second one. The patient is identified by the callback
-    number (the only identity this build has, PRD minimum-necessary fields);
-    it is hashed so the ledger never stores a raw phone number."""
-    customer_id = hashlib.sha256(f"{practice_id}:{caller_phone_number}".encode()).hexdigest()[:16]
-    return f"{practice_id}:{customer_id}:{reason}"
+    must not create a second one. Since ADR-038 the patient is the
+    identified registry record, so two patients sharing a phone no longer
+    collide. Hashed so the ledger never stores the patient id itself."""
+    patient_ref = hashlib.sha256(f"{practice_id}:{patient_id}".encode()).hexdigest()[:16]
+    return f"{practice_id}:{patient_ref}:{reason}"
 
 
-BookingStatus = Literal["booked", "already_booked", "in_progress", "unavailable", "need_callback"]
+BookingStatus = Literal["booked", "already_booked", "slot_taken", "in_progress", "unavailable", "failed"]
 
 
 @dataclass(frozen=True)
-class BookingOutcome:
+class BookingResult:
     status: BookingStatus
     reason: str
-    confirmation_id: str | None = None
+    confirmation: AppointmentConfirmation | None = None
+
+    @property
+    def confirmation_id(self) -> str | None:
+        return self.confirmation.confirmation_id if self.confirmation else None
 
 
-def book_for_caller(
-    *, practice_id: str, caller_phone_number: str | None, reason: str, booking_writer: BookingWriter
-) -> BookingOutcome:
+def book_slot(
+    *, practice_id: str, patient_id: str, reason: str, slot: Slot, booking_writer: BookingWriter
+) -> BookingResult:
+    """One ledger-backed write for an identified patient and an open slot.
+
+    - booked / already_booked: a confirmation exists (already_booked = this
+      patient already has one for this reason; it is returned, not rewritten);
+    - slot_taken: the PMS refused, someone took the time — offer others;
+    - in_progress: the token is pending (a concurrent write, or a crash) —
+      never write again, hand off (INC-104);
+    - unavailable: the ledger is down — fail closed, nothing written;
+    - failed: the PMS write raised; the token was released for a retry."""
     reason = normalize_reason(reason)
-    # No callback number = no patient identity = no idempotency key. Booking
-    # anyway under a shared "unknown" key would make every anonymous caller
-    # collide, so hand off instead.
-    if not caller_phone_number:
-        logger.info("booking without a callback number handed off to staff, no appointment written")
-        return BookingOutcome(status="need_callback", reason=reason)
     try:
         confirmation = booking_writer.book_appointment(
             practice_id=practice_id,
-            patient_name="(caller, not yet identified)",
-            provider="(unassigned — no slot-matching logic in this build)",
-            start_time="(unscheduled — stub, Phase 8 does real PMS slot-finding)",
-            duration_minutes=30,
-            idempotency_key=booking_idempotency_key(practice_id, caller_phone_number, reason),
+            # The PMS needs to know whose appointment it is; the registry id
+            # is enough for the demo PMS (a real PMS takes its own PatNum).
+            patient_name=f"patient:{patient_id}",
+            provider=slot.provider,
+            start_time=slot.start.isoformat(),
+            duration_minutes=slot.duration_minutes,
+            idempotency_key=patient_booking_key(practice_id, patient_id, reason),
         )
+    except SlotTaken:
+        return BookingResult(status="slot_taken", reason=reason)
     except BookingInProgress:
         logger.info("booking token still pending (reason=%s), handed off without a second write", reason)
-        return BookingOutcome(status="in_progress", reason=reason)
+        return BookingResult(status="in_progress", reason=reason)
     except BookingLedgerUnavailable:
-        return BookingOutcome(status="unavailable", reason=reason)
+        return BookingResult(status="unavailable", reason=reason)
+    except Exception as exc:  # noqa: BLE001 — a PMS error must not become a 500 mid-call
+        logger.warning("PMS write failed (%s); handed off", type(exc).__name__)
+        return BookingResult(status="failed", reason=reason)
     status: BookingStatus = "already_booked" if confirmation.was_duplicate_request else "booked"
-    return BookingOutcome(status=status, reason=reason, confirmation_id=confirmation.confirmation_id)
-
-
-_NEED_CALLBACK_RESPONSE = (
-    "I can help you book, but I need a callback number to set up the appointment. "
-    "Let me connect you with a staff member who can take your details."
-)
-_BOOKING_IN_PROGRESS_RESPONSE = (
-    "I'm still confirming a booking for you from a moment ago, so I won't create a second one. "
-    "A staff member will confirm it with you shortly."
-)
-_BOOKING_UNAVAILABLE_RESPONSE = (
-    "I can't confirm bookings right now, so I haven't scheduled anything. "
-    "Let me connect you with a staff member who can book it for you."
-)
+    return BookingResult(status=status, reason=reason, confirmation=confirmation)
 
 
 # How an approved confirmation SMS actually leaves the system. "simulated":
@@ -135,46 +160,24 @@ SmsDelivery = Literal["simulated", "provider"]
 SMS_DELIVERY: SmsDelivery = "simulated"
 
 
-def booking_response_text(outcome: BookingOutcome, sms_sent: bool) -> str:
-    """The sentence the caller hears, built from what the ledger/PMS returned."""
-    if outcome.status == "need_callback":
-        return _NEED_CALLBACK_RESPONSE
-    if outcome.status == "in_progress":
-        return _BOOKING_IN_PROGRESS_RESPONSE
-    if outcome.status == "unavailable":
-        return _BOOKING_UNAVAILABLE_RESPONSE
-    if outcome.status == "already_booked":
-        # Same patient, same reason, already booked: say so, never "booked
-        # again", and the SMS is not re-sent.
-        return (
-            f"You already have an appointment booked for {outcome.reason.replace('_', ' ')} "
-            f"(confirmation {outcome.confirmation_id}), so I haven't created a second one. "
-            "A staff member will confirm the exact time with you."
-        )
+def sms_sentence(sms_sent: bool) -> str:
+    """What the caller hears about the confirmation text, always the truth."""
     if sms_sent and SMS_DELIVERY == "provider":
-        return (
-            f"You're booked (confirmation {outcome.confirmation_id}) and I've texted you a confirmation. "
-            "A staff member will confirm the exact time with you shortly."
-        )
+        return "I've texted you a confirmation."
     if sms_sent:
         # Consent is on file, but no SMS provider is connected: never claim a
         # text was sent when nothing will arrive.
         return (
-            f"You're booked (confirmation {outcome.confirmation_id}). You're opted in to text "
-            "confirmations, but texting isn't connected in this build yet, so you won't receive one. "
-            "Real-time slot-finding and PMS write-back aren't wired up yet either — "
-            "a staff member will confirm the exact time with you shortly."
+            "You're opted in to text confirmations, but texting isn't connected in this build yet, "
+            "so you won't receive one."
         )
-    return (
-        f"You're booked (confirmation {outcome.confirmation_id}), but I don't have permission on file "
-        "to text you, so I can't send a confirmation that way. A staff member will follow up with the exact time."
-    )
+    return "I don't have permission on file to text you, so please keep your confirmation number."
 
 
 def confirmation_sms_text(confirmation_id: str) -> str:
     """Fixed template: appointment basics only (Quality Bar §3), never
     composed by a model."""
     return (
-        f"Your appointment request is confirmed (ref {confirmation_id}). "
-        "Our team will text or call you with the exact time. Reply STOP to opt out."
+        f"Your appointment is confirmed (ref {confirmation_id}). "
+        "Call us if you need to change it. Reply STOP to opt out."
     )

@@ -8,6 +8,9 @@ Every turn belongs to a call, identified by `call_id`:
   session, returns the new `call_id` in the response, and the client sends
   it back on the next turns (the simulator does this).
 
+The session also carries the booking dialog in progress (ADR-038): which
+step the caller is on, the identified patient_id and the times offered.
+
 The session is what the two incident controls hang off:
 - INC-131 (hold loop): spend and turns are added up per call; past either
   cap the call is handed to a human with no further model call. A session
@@ -31,7 +34,7 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 # Telephony call SIDs fit (Twilio: 34 chars); also rejects anything that
 # could carry free text (and PHI) into the session key.
@@ -63,6 +66,9 @@ class CallSession:
     spent_usd: float = 0.0
     booking_attempted: bool = False
     booking_completed: bool = False
+    # ADR-038: the booking dialog in progress on this call (identify the
+    # caller, offer times), or None. Read and replaced by the orchestrator.
+    booking_dialog: Any = None
 
 
 def budget_exceeded(session: CallSession, max_cost_usd: float, max_turns: int) -> str | None:

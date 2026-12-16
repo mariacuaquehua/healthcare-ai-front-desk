@@ -12,14 +12,20 @@ terraform {
     }
   }
 
-  # Remote state is recommended for team/CI use. Uncomment and fill in once
-  # the bootstrap bucket exists (create it once by hand or via a separate
-  # "bootstrap" Terraform root, since a backend can't provision itself).
+  # Remote state in GCS, so CD (GitHub Actions) and any second machine see
+  # the same state, with locking built in. Partial configuration: the bucket
+  # name holds the project id, so it lives in infra/backend.hcl (gitignored,
+  # copy backend.hcl.example) and is passed at init:
   #
-  # backend "gcs" {
-  #   bucket = "REPLACE_WITH_TF_STATE_BUCKET"
-  #   prefix = "healthcare-ai-front-desk/state"
-  # }
+  #   terraform -chdir=infra init -backend-config=backend.hcl
+  #
+  # The bucket is created once with gcloud (infra/README.md, "Remote state"),
+  # not by this root: a backend cannot provision itself, and keeping it out
+  # of this state means a `destroy` can never delete the state it runs on.
+  # CI runs `init -backend=false`, so it needs neither the bucket nor creds.
+  backend "gcs" {
+    prefix = "healthcare-ai-front-desk/state"
+  }
 }
 
 provider "google" {

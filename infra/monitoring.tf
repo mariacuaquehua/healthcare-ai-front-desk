@@ -413,7 +413,7 @@ resource "google_monitoring_alert_policy" "booking_completion_drop" {
 
   notification_channels = local.alert_channels
   documentation {
-    content   = "INC-123: fewer calls that tried to book ended up booked. Split metric call_booking_milestone by label path: a drop only on path=\"mcp_agent\" points at the booking agent's model (check model_fallback lines with component=booking_agent); a drop on both paths points at the ledger/PMS (status in_progress/unavailable) or at callers without a callback number. Group a failing call's turns by jsonPayload.call_ref on turn_telemetry lines."
+    content   = "INC-123: fewer calls that tried to book ended up booked (ADR-038 booking dialog, path=\"dialog\"). Find where calls stop: count turn_telemetry lines by jsonPayload.booking_step. Many handoff_not_found / retry_name / retry_dob = identification (check model_fallback lines with component=identity_extractor: Cloud DLP down); many retry_offer / handoff_unclear / follow_up = the caller's answers are misread (component=intent_router: the intent agent fell back to rules) or the offered times do not fit; handoff_unavailable / in_progress = the ledger/PMS. Group a failing call's turns by jsonPayload.call_ref."
     mime_type = "text/markdown"
   }
 

@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from src.app.config import get_settings
 from src.app.main import app
 from src.booking.consent import get_consent_gate
+from tests.booking_helpers import book_through_dialog
 
 client = TestClient(app)
 
@@ -32,16 +33,7 @@ def test_consent_grant_then_booking_sends_sms(monkeypatch):
     assert grant_response.status_code == 200
     assert grant_response.json()["granted"] is True
 
-    turn_response = client.post(
-        "/agents/turn",
-        json={
-            "practice_id": "practice-booking-test",
-            "caller_text": "I'd like to book a cleaning next week",
-            "caller_phone_number": "+15559876543",
-        },
-    )
-    assert turn_response.status_code == 200
-    body = turn_response.json()
+    body = book_through_dialog(client, call_id="CA-consent-sms-1", phone="+15559876543")[-1]
     assert body["route"] == "booking"
     assert body["sms_sent"] is True
     assert body["sms_delivery"] == "simulated"  # consent passed; nothing reaches the phone
@@ -52,16 +44,7 @@ def test_booking_without_prior_consent_does_not_send_sms(monkeypatch):
     monkeypatch.delenv("GCP_PROJECT_ID", raising=False)
     get_settings.cache_clear()
 
-    turn_response = client.post(
-        "/agents/turn",
-        json={
-            "practice_id": "practice-booking-test-2",
-            "caller_text": "I'd like to book a cleaning next week",
-            "caller_phone_number": "+15550000000",
-        },
-    )
-    assert turn_response.status_code == 200
-    body = turn_response.json()
+    body = book_through_dialog(client, call_id="CA-no-consent-1", phone="+15550000000")[-1]
     assert body["sms_sent"] is False
     assert body["sms_delivery"] is None
     assert body["booking_confirmation_id"] is not None

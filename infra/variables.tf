@@ -169,10 +169,10 @@ variable "ingest_max_versions_per_run" {
   default     = 10
 }
 
-variable "booking_agent_enabled" {
-  description = "Run new bookings through the ADK agent with MCP tools (ADR-033). false = deterministic booking path, same ledger and wording."
-  type        = bool
-  default     = true
+variable "practice_timezone" {
+  description = "IANA time zone of the practice: open times are offered and spoken in it (ADR-038)."
+  type        = string
+  default     = "America/Los_Angeles"
 }
 
 variable "enable_public_edge" {

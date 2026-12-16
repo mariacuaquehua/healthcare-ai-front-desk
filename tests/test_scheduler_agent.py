@@ -61,38 +61,61 @@ def test_faq_route_returns_grounded_answer_with_source():
     assert "8am to 5pm" in result.response_text
 
 
-def test_booking_without_consent_books_but_does_not_text():
+class _CallState:
+    """Stands in for the call session: carries the booking dialog between turns."""
+
+    booking_dialog = None
+
+
+def _book(orchestrator, phone="+15551234567"):
+    """The four turns of a booking call for the demo patient (ADR-038)."""
+    state = _CallState()
+    results = [
+        orchestrator.handle_turn("demo-practice", text, caller_phone_number=phone, call_state=state)
+        for text in ("I need to book an appointment for a cleaning", "Ana Lopez", "03/14/1990", "the first one")
+    ]
+    return results, state
+
+
+def test_booking_starts_by_asking_who_is_calling():
     orchestrator = _make_orchestrator_with_seeded_faq()
+    state = _CallState()
     result = orchestrator.handle_turn(
-        "practice-1", "I need to book an appointment for a cleaning", caller_phone_number="+15551234567"
+        "demo-practice", "I need to book an appointment for a cleaning", caller_phone_number="+15551234567",
+        call_state=state,
     )
-    assert result.route == "booking"
-    assert result.booking_confirmation_id is not None
-    assert result.sms_sent is False
-    assert "don't have permission" in result.response_text
+    assert result.route == "booking" and result.booking_step == "ask_name"
+    assert result.booking_confirmation_id is None
+    assert state.booking_dialog is not None  # the dialog waits for the next turn
+
+
+def test_booking_without_consent_books_but_does_not_text():
+    results, state = _book(_make_orchestrator_with_seeded_faq())
+    final = results[-1]
+    assert final.route == "booking" and final.booking_step == "booked"
+    assert final.booking_confirmation_id is not None
+    assert final.sms_sent is False
+    assert "don't have permission" in final.response_text
+    assert state.booking_dialog is None  # done: the call is free for the next request
 
 
 def test_booking_with_consent_books_and_texts():
     consent_gate = InMemoryConsentGate()
     consent_gate.grant("+15551234567", "informational", "2026-12-01T00:00:00Z")
-    orchestrator = _make_orchestrator_with_seeded_faq(consent_gate=consent_gate)
-    result = orchestrator.handle_turn(
-        "practice-1", "I need to book an appointment for a cleaning", caller_phone_number="+15551234567"
-    )
-    assert result.route == "booking"
-    assert result.sms_sent is True
+    final = _book(_make_orchestrator_with_seeded_faq(consent_gate=consent_gate))[0][-1]
+    assert final.route == "booking"
+    assert final.sms_sent is True
     # No SMS provider is connected: the caller is told the truth.
-    assert result.sms_delivery == "simulated"
-    assert "you won't receive one" in result.response_text
-    assert "texted you" not in result.response_text
+    assert final.sms_delivery == "simulated"
+    assert "you won't receive one" in final.response_text
+    assert "texted you" not in final.response_text
 
 
 def test_provider_delivery_wording_is_ready_for_a_real_integration(monkeypatch):
     import src.booking.policy as policy
 
     monkeypatch.setattr(policy, "SMS_DELIVERY", "provider")
-    outcome = policy.BookingOutcome(status="booked", reason="cleaning", confirmation_id="c-1")
-    assert "texted you a confirmation" in policy.booking_response_text(outcome, sms_sent=True)
+    assert "texted you a confirmation" in policy.sms_sentence(sms_sent=True)
 
 
 def test_booking_retry_with_same_idempotency_key_does_not_duplicate():
@@ -173,7 +196,8 @@ def test_cancel_request_does_not_book_and_hands_off_to_staff():
     assert result.sms_sent is False
     assert "booked" not in result.response_text.lower()
     assert "staff" in result.response_text.lower()
-    assert "booking_action=cancel" in result.reason
+    assert result.intent == "cancel" and result.booking_step == "handoff_cancel"
+    assert booking_writer._by_key == {}
 
 
 def test_reschedule_request_does_not_book():
@@ -181,7 +205,7 @@ def test_reschedule_request_does_not_book():
     result = orchestrator.handle_turn("practice-1", "Can I reschedule my cleaning to next week?")
     assert result.route == "booking"
     assert result.booking_confirmation_id is None
-    assert "booking_action=reschedule" in result.reason
+    assert result.intent == "reschedule" and result.booking_step == "handoff_reschedule"
 
 
 def test_classify_booking_action_variants():
