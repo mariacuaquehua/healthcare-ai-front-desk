@@ -1,0 +1,38 @@
+# --- Terraform ---
+.terraform/
+# Real variable values (project id, alert email). Only the .example is committed.
+terraform.tfvars
+*.auto.tfvars
+# State and plans contain resource IDs, service account emails and any
+# sensitive attribute in plain text: never commit them.
+*.tfstate
+*.tfstate.*
+.terraform.tfstate.lock.info
+tfplan
+*.tfplan
+crash.log
+# NOTE: .terraform.lock.hcl IS committed on purpose (pins provider versions).
+
+# --- Python ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# --- Local config / secrets ---
+.env
+.env.*
+!.env.example
+*.pem
+*-key.json
+application_default_credentials.json
+
+# --- Exported logs (scripts/success_metrics.py input) ---
+logs.json
+*.logs.json
+
+# --- IDE / OS ---
+.idea/
+.vscode/
+.DS_Store

@@ -1,0 +1,79 @@
+# CI — the release gate from the PRD: "CI/CD gated by the golden eval set".
+#
+# Runs on every push and every pull request to main. Needs NO cloud
+# credentials and NO secrets: every backend falls back to its Fake (no
+# GCP_PROJECT_ID), and the Launch Gate uses the deterministic judge
+# (--llm-judge fake). That is deliberate — a gate that needs a cloud account
+# to run is a gate that gets skipped.
+#
+# Two jobs, both required:
+#   tests-and-launch-gate : pytest + eval/run_evals.py (exit 1 on NO-GO)
+#   terraform             : fmt -check + validate, without a backend or creds
+#
+# CD (build an image tagged with the commit SHA, deploy it) is NOT here yet:
+# it needs remote Terraform state and Workload Identity Federation first
+# (docs/KNOWN_GAPS.md §7).
+
+name: ci
+
+on:
+  push:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests-and-launch-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Force every factory onto its Fake backend, whatever the runner has.
+      GCP_PROJECT_ID: ""
+      ENABLE_CLOUD_MONITORING_METRICS: "false"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12" # same as the Dockerfile
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Unit and API tests
+        run: python -m pytest -q
+
+      - name: Launch Gate (E-01, E-24, E-25 must pass)
+        run: python -m eval.run_evals --llm-judge fake
+
+  terraform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+
+      - name: Format check
+        run: terraform fmt -check -recursive -diff
+
+      - name: Init (no backend, no credentials)
+        run: terraform init -backend=false -input=false
+
+      - name: Validate
+        run: terraform validate

@@ -1,0 +1,293 @@
+# Enterprise Healthcare AI Front Desk Orchestrator
+
+A GCP-native, multi-agent re-architecture of **PearlDesk** — the fictional
+dental-practice AI front desk from an AI Product Manager bootcamp case
+study — built as a portfolio project for Forward Deployed Engineer (FDE)
+and AI Solutions Architect interviews.
+
+The original PearlDesk case describes a production incident history
+(INC-104, INC-117, INC-123, INC-131, INC-138 — see
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)) for a system built on an
+unspecified stack. This repository is one concrete, opinionated answer to
+"how would you actually build this, safely, on GCP" — not a claim that
+PearlDesk itself runs this code.
+
+**This is a design and engineering exercise, not a product.** The stack has
+been deployed to the author's private GCP project and verified end to end
+through the web simulator, but no real patient, PMS, or telephony system is
+connected to it, and the deployment is not publicly reachable. See
+[Honesty Notes](#honesty-notes-what-actually-ran) below for exactly what
+did and did not execute.
+
+> **License:** source-available, view and learn only — this is **not** open
+> source. You may read, clone and run it privately to study it, but not reuse
+> it to build your own project. See [License](#license).
+
+## What it does
+
+A caller (voice or SMS) reaches an AI agent that can:
+
+- Redact PII/PHI from every turn before it reaches any model or log (Cloud DLP).
+- Classify and immediately escalate dental emergencies, overriding every
+  other response path (Guard Router).
+- Answer questions only from a versioned, per-practice knowledge base —
+  never from open-ended generation (Practice Brain / BigQuery Vector Search).
+- Book, reschedule, and confirm appointments idempotently, with consent-gated
+  SMS confirmations (FastMCP tools + Open Dental PMS integration).
+- Review every outgoing response for clinical-advice language and PHI leaks
+  before it reaches the caller (Post-Guard).
+
+## Architecture at a glance
+
+```
+caller (voice/SMS)
+      │
+      ▼
+ Redactor (Cloud DLP)  ──strips PII/PHI──▶  Guard Router (Gemini)
+      │                                           │
+      │                              emergency ───┼─── faq/booking
+      │                                 │          │
+      │                                 ▼          ▼
+      │                         escalate to   Practice Brain (RAG,       Scheduler (ADK agent)
+      │                         human, NOW    BigQuery Vector Search)         │
+      │                                 │          │                          ▼
+      │                                 │          │                  FastMCP tools:
+      │                                 │          │                  book_appointment,
+      │                                 │          │                  send_sms (consent-gated),
+      │                                 │          │                  escalate_to_human
+      │                                 ▼          ▼                          │
+      └───────────────────────▶  Post-Guard (final safety/PHI review)  ◀──────┘
+                                         │
+                                         ▼
+                                   response to caller
+```
+
+Full component-by-component detail, the incident-to-decision mapping, and
+the complete ADR log live in the "Architecture Blueprint" living doc (see
+`docs/ARCHITECTURE.md` for the link) and in `docs/ARCHITECTURE.md` itself.
+
+## Repository layout
+
+```
+src/
+  app/            FastAPI app, settings, Jinja2 web simulator
+  guards/         Redaction (DLP), Guard Router, Post-Guard
+  rag/            Chunking, embeddings, Practice Brain (BigQuery Vector Search)
+  agents/         Scheduler orchestrator (google-adk)
+  booking/        Idempotent booking, consent gate, Open Dental PMS client
+  mcp_server/     FastMCP tool layer
+  observability/  Structured JSON logging, custom metrics
+infra/            Terraform (Cloud Run, BigQuery, IAM, DLP, Secret Manager, Storage)
+eval/             Golden-set eval harness (consumes eval/golden_set.json)
+tests/            pytest suite (192 tests)
+docs/             This project's own documentation (architecture, runbook, gaps, interview notes)
+```
+
+## Running it
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+uvicorn src.app.main:app --port 8080 --reload
+# → http://localhost:8080/simulator for the web chat simulator
+# → http://localhost:8080/docs for the OpenAPI explorer
+```
+
+**Step-by-step commands** — build the image, `terraform validate` /
+`plan` / `apply`, deploy, record consent, and the curl smoke tests that
+prove a deploy came up correctly — are in
+[`docs/RUNBOOK.md`](docs/RUNBOOK.md).
+
+Every external dependency (Cloud DLP, Vertex AI, BigQuery, Open Dental,
+Cloud Monitoring) follows the same pattern: a `Fake*` implementation runs
+with zero configuration and zero cost, and a `Real*` implementation
+activates only when the relevant `Settings` fields are populated — most of
+them gated on `Settings.is_configured_for_gcp`, with Cloud Monitoring
+gated separately and more conservatively (`enable_cloud_monitoring_metrics`,
+default `False` — see ADR-016). With no `.env` at all, the entire app runs
+end-to-end on Fakes.
+
+### Running tests and evals
+
+```bash
+pytest -q                    # 192 tests
+python -m eval.run_evals     # Launch Gate: GO/NO-GO on the 3 must-pass scenarios
+```
+
+Success metrics against the PearlDesk baseline (containment, booking
+completion, latency, cost per call — and which ones cannot be measured
+without telephony): [`docs/SUCCESS_METRICS.md`](docs/SUCCESS_METRICS.md).
+
+### Deploying your own copy (for study)
+
+Nothing in this repository points at the author's cloud resources: the GCP
+project ID, region, alert email and image path all come from
+`infra/terraform.tfvars`, which is git-ignored and never committed. To deploy
+it you need **your own** GCP project with billing enabled, and you pay for
+what it uses (Cloud Run, Vertex AI/Gemini, BigQuery, Cloud DLP).
+
+```bash
+cp infra/terraform.tfvars.example infra/terraform.tfvars   # fill in YOUR project
+```
+
+Then follow [`infra/README.md`](infra/README.md) for the one-time setup and
+[`docs/RUNBOOK.md`](docs/RUNBOOK.md) for every release. The Cloud Run
+service is private by design (no `allUsers` invoker): reach it with
+`gcloud run services proxy`, using an identity that has `roles/run.invoker`.
+
+## Practice knowledge: the source of truth
+
+The agent answers FAQ questions **only** from content a practice has
+approved. That content lives in versioned Markdown files:
+
+```
+content/approved/<practice_id>/v<N>.md     e.g. content/approved/demo-practice/v1.md
+```
+
+On GCP the approved source is the same layout under `approved/` in the
+practice_brain Cloud Storage bucket; the repository's `content/approved/`
+is the local equivalent. The agent never reads these files at runtime (the
+Docker image does not even include `content/`). What the agent queries is
+the Practice Brain built from them:
+
+1. **Ingest**: the file is split into chunks, each chunk is embedded with
+   `text-embedding-005`, and the rows are written to the BigQuery table
+   `practice_brain_embeddings` with `is_active = FALSE`.
+2. **Promote**: that version becomes the practice's single active version
+   (`is_active = TRUE`); the previous one is deactivated, not deleted.
+
+On GCP both steps are done by the **weekly ingest job** (Mondays 06:00
+America/Los_Angeles, or on demand), which publishes the newest version in
+`approved/` — so approving a document IS publishing it (ADR-034/035).
+Locally, the script below calls `/rag/ingest-approved` and `/rag/promote`.
+3. **Answer**: on each FAQ turn, BigQuery Vector Search returns the top 3
+   chunks filtered by `practice_id` and `is_active = TRUE`, and Gemini writes
+   the reply using only those chunks. If nothing matches, the caller hears
+   "I don't have an approved answer for that yet — let me get you a human."
+
+So **at runtime the source of truth is the active version in BigQuery**, and
+editing a `.md` file changes nothing until it is ingested and promoted. Only
+the FAQ route uses this content; emergency escalation and booking do not.
+Locally (no GCP), the Practice Brain is in memory and starts empty.
+
+### Publishing new content
+
+Never edit a version that has already been ingested. Publish a new version
+file instead, so the history is kept and rollback is cheap.
+
+**On GCP:** upload to `staging/`, approve by copying to `approved/`, and
+let the job publish it (or run it now) — the exact commands, verification
+and rollback are in [`docs/RUNBOOK.md` §6](docs/RUNBOOK.md#6-practice-content-publish-and-roll-back).
+
+**Locally:**
+
+```bash
+# 1. Write the new version
+#    content/approved/demo-practice/v2.md
+
+# 2. With the app running locally (uvicorn ... --port 8080)
+python3 -m scripts.ingest_demo_content --dry-run                         # check it picks v2
+python3 -m scripts.ingest_demo_content --via-api http://localhost:8080   # ingest + promote
+```
+
+`scripts/ingest_demo_content.py` discovers every
+`content/approved/<practice_id>/v<N>.md` file and, by default, ingests and
+promotes only the **latest version of each practice** (natural ordering, so
+`v10` comes after `v9`). Files with any other name, such as `notes.md` or
+`v2-draft.md`, are ignored, so drafts can sit next to approved versions.
+
+| Option | What it does |
+|---|---|
+| `--dry-run` | List what would be ingested, then exit |
+| `--practice <id>` | Only this practice |
+| `--version vN` | Exactly this version instead of the latest |
+| `--no-promote` | Ingest without activating it, to review before it goes live |
+| `--via-api <url>` | Ask a running **local** server to ingest and promote; without it, the script only checks that the content parses and chunks, using a throwaway in-memory store |
+| `--source gcs --bucket <name>` | List the bucket's `approved/` instead of the repository (with `--dry-run`: what the GCP job will pick up) |
+
+> **Do not ingest the same version twice.** Each chunk gets a random
+> `chunk_id` and the BigQuery load only appends, so re-ingesting a version
+> duplicates its chunks and search starts returning repeated passages.
+
+### Rolling back
+
+The old version is still in BigQuery, so roll back by **promoting** it, not
+by ingesting it again. On GCP, first remove the bad version from
+`approved/`, or the next Monday run publishes it again (RUNBOOK §6.3).
+
+```bash
+curl -X POST http://localhost:8080/rag/promote \
+  -H "Content-Type: application/json" \
+  -d '{"practice_id":"demo-practice","version_id":"v1"}'
+```
+
+## Known gaps
+
+This project is deliberately honest about what is incomplete or
+unverified. The full list — with reasoning for each — is in
+[`docs/KNOWN_GAPS.md`](docs/KNOWN_GAPS.md). Headlines:
+
+- Booking idempotency is persistent (BigQuery `idempotency_ledger`, keyed by patient + reason), but each booking turn pays ~2–4 s of DML, so booking turns miss the p95 latency target.
+- The confirmation SMS passes a real consent check, but delivery is simulated (`sms_delivery: "simulated"`): no SMS provider is connected.
+- Approving content publishes it on the next weekly job run; the only automated check before publication is "not empty".
+- CI runs `pytest`, the Launch Gate and `terraform validate` on every push; CD is not built: images are built with Cloud Build and deployed with gcloud (RUNBOOK §3).
+- Rate limiting is in-memory per Cloud Run instance; there is no network-edge protection (Cloud Armor) yet.
+- Coverage Check (insurance eligibility) is out of the MVP.
+- Pinned Gemini model IDs have retirement dates that are tracked by hand.
+- Re-ingesting a Practice Brain version duplicates its chunks: `chunk_id` is random and the BigQuery load only appends. The weekly job avoids it by skipping versions already in BigQuery; a manual `/rag/ingest` does not.
+- Cancel and reschedule requests are detected with English keywords and handed to staff; they never touch the PMS, and paraphrases or other languages are not detected yet.
+
+## Honesty notes: what actually ran
+
+The first version of this project was built in a sandboxed environment with
+**no network access**, where code depending on `fastapi`, `google-adk`,
+`fastmcp` or any GCP SDK could only be syntax-checked. It has since been run
+for real:
+
+- The full pytest suite and the Launch Gate pass locally.
+- `infra/` was applied with Terraform to a private GCP project.
+- The `Real*` path — Cloud DLP redaction, the Gemini Guard Router and
+  Post-Guard, `text-embedding-005` embeddings, BigQuery Vector Search, the ADK
+  scheduler agent and the BigQuery consent gate — was exercised end to end
+  through the web simulator on Cloud Run.
+
+Getting there surfaced real deployment bugs that are documented in
+[`infra/README.md`](infra/README.md#deployment-notes): Gemini 2.5 models
+retired on Vertex AI (now `gemini-3.8-flash` / `gemini-3.5-flash-lite`,
+served from the `global` location), DLP templates referenced by number
+instead of full resource name, BigQuery streaming inserts blocking the
+`UPDATE` used to promote a version (replaced with load jobs), and the ADK
+`Runner` API needing `types.Content` messages and a session per turn.
+
+Even before deployment, `eval/` was the part that ran for real from day one: `eval/harness/` and `eval/run_evals.py` depend on nothing but the
+Python standard library and the project's own `Fake*` classes, so they
+**did run for real**, repeatedly, with `pytest` and as a live end-to-end
+script. That real execution is what caught two genuine bugs during
+development (a gap in the Phase 3 emergency-keyword lexicon, and a
+project-scoped-instead-of-dataset-scoped BigQuery IAM grant in
+`infra/iam.tf`) — both fixed, both now covered by a regression test.
+`src/rag/` is stdlib-only too, so the same is true of
+`scripts/ingest_demo_content.py`: it really chunks, embeds, writes, and
+promotes `content/approved/demo-practice/v1.md` into the Practice Brain
+(`tests/test_ingest_demo_content.py`, 7/7 passing) — with the caveat that
+`FakeEmbedder` has no real semantic meaning, so this proves the pipeline
+wiring, not retrieval quality. See `docs/KNOWN_GAPS.md` §9 for the full
+caveat. See `docs/KNOWN_GAPS.md` for the complete, itemized breakdown of
+what ran for real versus what was only syntax-checked.
+
+## For interviews / portfolio
+
+See [`docs/INTERVIEW_NOTES.md`](docs/INTERVIEW_NOTES.md) for a one-paragraph
+case summary and a one-line portfolio blurb.
+
+## License
+
+Copyright (c) 2026 <YOUR NAME>. All rights reserved.
+
+This repository is **source-available for viewing and learning only**. You
+may read it, clone it, and run it privately — on your own cloud resources —
+to study how it works. You may not copy or adapt it to build your own
+project, redistribute it, use it commercially or in production, or present
+it as your own work without written permission. Full terms are in
+[`LICENSE`](LICENSE).

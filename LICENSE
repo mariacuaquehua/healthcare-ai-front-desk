@@ -1,0 +1,63 @@
+Portfolio Source-Available License — View Only
+
+Copyright (c) 2026 Maria Natividad Cuaquehua Amador. All rights reserved.
+
+This repository ("the Software") is published as part of a personal
+portfolio. Its source code, infrastructure definitions, documentation and
+other contents are made visible so that others can read them and learn from
+them. Publishing it does not make it open source.
+
+1. Permitted use
+   You may, free of charge:
+   a) view and read the Software, including on GitHub or any site where the
+      copyright holder publishes it;
+   b) download or clone it to your own machine and run it privately for the
+      sole purpose of personal study and evaluation;
+   c) quote short excerpts in reviews, articles, talks or discussions, with
+      attribution to the copyright holder and a link to the original
+      repository.
+
+2. Restrictions
+   Without prior written permission from the copyright holder, you may NOT:
+   a) copy, modify, adapt or translate the Software, in whole or in
+      substantial part, to create your own project, product or service;
+   b) redistribute, publish, sublicense, sell or rent the Software or any
+      derivative work;
+   c) use the Software, or any substantial part of it, in production, for
+      commercial purposes, or to provide a service to third parties;
+   d) present the Software or any part of it as your own work, including in
+      a portfolio, a job application or academic coursework;
+   e) use the Software or its contents to train, fine-tune or evaluate
+      machine-learning models.
+
+3. Your own resources
+   Any deployment you make while studying the Software must use your own
+   cloud accounts, projects, credentials and billing. Nothing in this
+   repository grants you access to, or the right to use, any account or
+   resource belonging to the copyright holder.
+
+4. GitHub
+   Where the Software is hosted on GitHub, GitHub's Terms of Service allow
+   users to view and fork public repositories on GitHub. That permission is
+   limited to GitHub's own functionality; it grants none of the rights
+   restricted in section 2.
+
+5. Third-party components
+   Third-party libraries and services referenced by the Software remain
+   under their own licenses. This license covers only the copyright holder's
+   original work.
+
+6. Permission requests
+   To request permission for a use that this license does not allow, contact
+   the copyright holder through the profile where the Software is published.
+
+7. No warranty
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+   WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF
+   OR IN CONNECTION WITH THE SOFTWARE OR THE USE OF IT. Running the Software
+   on a cloud provider can incur costs; you are solely responsible for them.
+   The Software is a demonstration and is not certified for handling real
+   patient data or protected health information.

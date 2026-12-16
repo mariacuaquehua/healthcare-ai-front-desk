@@ -1,0 +1,56 @@
+# --- Phases 1-2: app skeleton + PII/PHI redaction ---
+fastapi>=0.115.6
+uvicorn[standard]>=0.34.0
+pydantic>=2.10.4
+pydantic-settings>=2.7.1
+google-cloud-dlp>=3.26.0  # Phase 2: real PII/PHI redaction (Cloud DLP, ADR-008).
+                           # Only imported when get_redactor() picks CloudDLPRedactor
+                           # (project_id + templates configured) — see
+                           # src/guards/redaction.py. Without that configuration,
+                           # tests and local startup use FakeRedactor and never
+                           # load this package.
+google-genai>=1.3.0        # Phase 3: real Guard Router and Post-Guard (Gemini, pinned).
+                           # Only imported when get_guard() picks VertexAIGuard
+                           # (project_id configured) — see src/guards/guard_model.py.
+                           # Without GCP_PROJECT_ID, tests and local startup use FakeGuard.
+
+google-cloud-bigquery>=3.27.0  # Phase 4: Practice Brain / Vector Search.
+                                # Only imported when get_writer() picks
+                                # BigQueryPracticeBrainWriter (project_id
+                                # configured) — see src/rag/practice_brain.py.
+
+google-cloud-storage>=2.19.0  # ADR-034: read approved/ from the practice_brain bucket.
+                               # Only imported when get_content_source() picks
+                               # GCSContentSource (GCP + bucket configured) — see
+                               # src/rag/content_source.py.
+
+# --- Later phases (enabled as the project advances; keeping them commented
+# out avoids installing GCP dependencies before they are needed) ---
+google-adk>=2.0,<3.0  # Phase 5: multi-agent orchestration (LlmAgent/Runner).
+                       # 2.x is the current line (GA May 2026, graph-based
+                       # execution engine). Only imported inside
+                       # ADKSchedulerOrchestrator.__init__ — see
+                       # src/agents/scheduler_agent.py.
+fastmcp>=3.0,<4.0  # Phase 6: MCP Server Layer (src/mcp_server/server.py).
+                   # 3.x is the current line (checked against the official
+                   # docs, gofastmcp.com); only used in that file, never
+                   # imported by src/app/main.py.
+
+jinja2>=3.1.4  # Phase 8: web simulator (src/app/templates/simulator.html, GET /simulator)
+
+# --- Later phases ---
+# google-cloud-monitoring==2.27.0  # Phase 9: custom metrics (CloudMonitoringMetricsSink,
+                                    # src/observability/metrics.py). Commented out on purpose:
+                                    # unlike DLP/Vertex AI/BigQuery, there is NO budget alert
+                                    # for Cloud Monitoring yet. Settings.enable_cloud_monitoring_metrics
+                                    # defaults to False even if this package is installed;
+                                    # not installing it is a second barrier, not the only one.
+# google-cloud-secret-manager==2.21.1 # Phase 9+: credential hardening
+                                       # (today the Open Dental credentials are read as
+                                       # regular Settings — like GCP_PROJECT_ID — so there
+                                       # are no real secrets to protect yet)
+
+# --- Testing (httpx is also used by src/booking/opendental.py, Phase 8 —
+# imported there only inside OpenDentalBookingWriter.book_appointment) ---
+pytest==8.3.4
+httpx>=0.28.1

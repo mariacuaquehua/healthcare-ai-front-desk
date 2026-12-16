@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{{ app_name }} — Call Simulator</title>
+<style>
+  body { font-family: -apple-system, Segoe UI, sans-serif; max-width: 720px; margin: 2rem auto; background: #f5f6f8; color: #1a1a1a; }
+  h1 { font-size: 1.2rem; }
+  .controls { display: flex; gap: 0.75rem; margin-bottom: 1rem; flex-wrap: wrap; align-items: center; background: #fff; padding: 0.75rem; border-radius: 8px; }
+  .controls label { font-size: 0.85rem; }
+  #transcript { background: #fff; border-radius: 8px; padding: 1rem; min-height: 320px; margin-bottom: 1rem; }
+  .turn { margin-bottom: 0.9rem; }
+  .caller { color: #555; }
+  .caller b { color: #111; }
+  .assistant { background: #eef3ff; padding: 0.6rem 0.8rem; border-radius: 8px; margin-top: 0.3rem; }
+  .assistant.emergency { background: #ffe9e9; }
+  .assistant.booking { background: #e9fff0; }
+  .assistant.error { background: #fff4e0; color: #8a4b00; font-family: monospace; font-size: 0.85rem; }
+  button:disabled { opacity: 0.6; cursor: wait; }
+  .meta { font-size: 0.72rem; color: #888; margin-top: 0.25rem; }
+  form { display: flex; gap: 0.5rem; }
+  input[type=text] { flex: 1; padding: 0.5rem; border-radius: 6px; border: 1px solid #ccc; }
+  button { padding: 0.5rem 1rem; border-radius: 6px; border: none; background: #2a5bd7; color: #fff; cursor: pointer; }
+  button.secondary { background: #888; }
+  .note { font-size: 0.75rem; color: #888; margin-top: 1.5rem; }
+</style>
+</head>
+<body>
+  <h1>{{ app_name }} — Call Simulator (Phase 8, validation surface)</h1>
+
+  <div class="controls">
+    <label>Practice ID <input type="text" id="practiceId" value="demo-practice"></label>
+    <label>Phone <input type="text" id="phoneNumber" value="+15551234567"></label>
+    <label><input type="checkbox" id="smsChannel"> SMS channel</label>
+    <button type="button" class="secondary" id="grantConsentBtn">Grant SMS consent for this phone</button>
+  </div>
+
+  <div id="transcript"></div>
+
+  <form id="turnForm">
+    <input type="text" id="callerText" placeholder="Type what the caller says…" autocomplete="off">
+    <button type="submit">Send</button>
+    <button type="button" class="secondary" id="newCallBtn">New call</button>
+  </form>
+
+  <p class="note">
+    Every message is one turn of the current call: the first turn opens a call session on the server and the
+    page sends its <code>call_id</code> back on the next turns. <b>New call</b> hangs up and starts another one
+    (new session, new per-call budget). <span id="callInfo"></span>
+    This page is a validation surface for demoing the pipeline end to end; it is not a real telephony client.
+  </p>
+
+<script>
+let turnCount = 0;
+let callId = null;
+
+function showCall() {
+  document.getElementById('callInfo').textContent = callId ? `Current call: ${callId}.` : 'No call yet.';
+}
+showCall();
+
+document.getElementById('newCallBtn').addEventListener('click', () => {
+  callId = null;
+  turnCount = 0;
+  document.getElementById('transcript').innerHTML = '';
+  showCall();
+});
+
+function addTurn(callerText, result) {
+  const transcript = document.getElementById('transcript');
+  const wrap = document.createElement('div');
+  wrap.className = 'turn';
+  const routeClass = result.route === 'emergency' ? 'emergency' : (result.route === 'booking' ? 'booking' : '');
+  const metaParts = [`route=${result.route}`, `backend=${result.orchestrator_backend}`];
+  if (result.post_guard_violations && result.post_guard_violations.length) {
+    metaParts.push(`post-guard: ${result.post_guard_violations.join(', ')}`);
+  }
+  if (result.sms_sent) {
+    metaParts.push(result.sms_delivery === 'simulated' ? 'SMS simulated (not delivered)' : 'SMS sent');
+  }
+  if (result.booking_confirmation_id) metaParts.push(`confirmation ${result.booking_confirmation_id}`);
+
+  const callerDiv = document.createElement('div');
+  callerDiv.className = 'caller';
+  callerDiv.innerHTML = '<b>Caller:</b> ';
+  callerDiv.appendChild(document.createTextNode(callerText));
+
+  const assistantDiv = document.createElement('div');
+  assistantDiv.className = `assistant ${routeClass}`;
+  assistantDiv.textContent = result.response_text;
+
+  const metaDiv = document.createElement('div');
+  metaDiv.className = 'meta';
+  metaDiv.textContent = metaParts.join(' · ');
+
+  wrap.appendChild(callerDiv);
+  wrap.appendChild(assistantDiv);
+  wrap.appendChild(metaDiv);
+  transcript.appendChild(wrap);
+  transcript.scrollTop = transcript.scrollHeight;
+}
+
+document.getElementById('turnForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const callerText = document.getElementById('callerText').value.trim();
+  if (!callerText) return;
+  const practiceId = document.getElementById('practiceId').value.trim();
+  const phoneNumber = document.getElementById('phoneNumber').value.trim();
+  const channel = document.getElementById('smsChannel').checked ? 'sms' : 'voice';
+
+  // Button disabled while waiting: a real Gemini call takes 1-2 s and a
+  // double click would send the turn twice.
+  const sendButton = e.target.querySelector('button[type=submit]');
+  sendButton.disabled = true;
+  sendButton.textContent = 'Sending…';
+  try {
+    const response = await fetch('/agents/turn', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        practice_id: practiceId,
+        caller_text: callerText,
+        caller_phone_number: phoneNumber || null,
+        channel: channel,
+        is_first_turn: turnCount === 0,
+        call_id: callId,
+      }),
+    });
+    if (!response.ok) {
+      // A 500 returns plain text, not JSON: without this check
+      // response.json() threw and the button seemed to do nothing.
+      const detail = (await response.text()).slice(0, 300);
+      addError(callerText, `Error ${response.status}: ${detail}`, response.headers.get('x-request-id'));
+      return;
+    }
+    const result = await response.json();
+    callId = result.call_id;
+    showCall();
+    addTurn(callerText, result);
+    turnCount += 1;
+    document.getElementById('callerText').value = '';
+  } catch (err) {
+    addError(callerText, `Network error: ${err.message}`, null);
+  } finally {
+    sendButton.disabled = false;
+    sendButton.textContent = 'Send';
+  }
+});
+
+function addError(callerText, message, requestId) {
+  const transcript = document.getElementById('transcript');
+  const wrap = document.createElement('div');
+  wrap.className = 'turn';
+  const callerDiv = document.createElement('div');
+  callerDiv.className = 'caller';
+  callerDiv.innerHTML = '<b>Caller:</b> ';
+  callerDiv.appendChild(document.createTextNode(callerText));
+  const errorDiv = document.createElement('div');
+  errorDiv.className = 'assistant error';
+  errorDiv.textContent = message;
+  wrap.appendChild(callerDiv);
+  wrap.appendChild(errorDiv);
+  if (requestId) {
+    // The same request_id appears on every log line of that turn in Cloud Logging.
+    const metaDiv = document.createElement('div');
+    metaDiv.className = 'meta';
+    metaDiv.textContent = `request_id=${requestId} (search for it in Cloud Logging)`;
+    wrap.appendChild(metaDiv);
+  }
+  transcript.appendChild(wrap);
+}
+
+document.getElementById('grantConsentBtn').addEventListener('click', async () => {
+  const phoneNumber = document.getElementById('phoneNumber').value.trim();
+  await fetch('/consent/grant', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      phone_number: phoneNumber,
+      consent_type: 'informational',
+      granted_at: new Date().toISOString(),
+    }),
+  });
+  alert('Consent granted for ' + phoneNumber);
+});
+</script>
+</body>
+</html>

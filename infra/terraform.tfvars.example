@@ -1,0 +1,30 @@
+# Copy this file to terraform.tfvars (git-ignored) and fill in your real
+# values. Never commit terraform.tfvars to the repository.
+
+project_id  = "your-gcp-project-id"
+region      = "us-central1"
+environment = "dev"
+app_name    = "healthcare-ai-front-desk"
+
+# Must point to an image that already exists in Artifact Registry before the
+# first apply (see infra/README.md). After that, new images are deployed with
+# `gcloud run services update --image=...`: Terraform ignores changes to this
+# value on purpose (lifecycle ignore_changes in cloud_run.tf).
+container_image = "us-central1-docker.pkg.dev/your-gcp-project-id/healthcare-ai/app:v1"
+
+alert_notification_email = "you@example.com"
+
+# INC-131 (monitoring.tf). Prices: USD per MILLION tokens, [input, output],
+# copied from the current Vertex AI pricing page — the values below are
+# placeholders, not real prices. Any model left out is reported as
+# "unpriced_models" in turn_telemetry and counted as $0.
+# model_prices_usd_per_mtok = {
+#   "gemini-3.8-flash"      = [0.0, 0.0]
+#   "gemini-3.5-flash-lite" = [0.0, 0.0]
+#   "text-embedding-005"    = [0.0, 0.0]
+# }
+# enable_turn_alerting    = true
+# latency_p95_alert_ms    = 1500
+# cost_per_turn_alert_usd = 0.01
+# turns_per_5min_alert    = 200
+# rate_limit_global_per_minute = 300
