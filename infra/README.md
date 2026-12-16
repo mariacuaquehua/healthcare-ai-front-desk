@@ -154,7 +154,8 @@ It deploys the image only; this Terraform stays manual.
    terraform -chdir=infra output -raw cd_deployer_service_account
    ```
 
-4. In GitHub → Settings → Secrets and variables → Actions:
+4. In GitHub → Settings → Environments → create `main` (the name
+   `deploy.yml` declares with `environment: main`) and add, inside it:
    - **Secrets:** `GCP_PROJECT_ID` (your project id), `WIF_PROVIDER` (the
      first output), `DEPLOY_SERVICE_ACCOUNT` (the second).
    - **Variables:** `GCP_REGION` (e.g. `us-central1`), `CLOUD_RUN_SERVICE`

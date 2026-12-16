@@ -14,7 +14,8 @@
 # - The project id is a secret, so GitHub masks it in the logs of this
 #   public repository (it is also kept out of git, like terraform.tfvars).
 #
-# Setup (once): infra/README.md, "CD from GitHub Actions".
+# Setup (once): infra/README.md, "CD from GitHub Actions". In the GitHub
+# environment "main" (Settings → Environments → main):
 #   secrets:   GCP_PROJECT_ID, WIF_PROVIDER, DEPLOY_SERVICE_ACCOUNT
 #   variables: GCP_REGION, CLOUD_RUN_SERVICE, INGEST_JOB
 
@@ -42,6 +43,11 @@ jobs:
       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # The secrets and variables live in the GitHub environment "main": a job
+    # only sees an environment's values if it names it here. Protection
+    # rules on the environment (required reviewers, branch policy) also
+    # apply to every deploy.
+    environment: main
     env:
       SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
       REGION: ${{ vars.GCP_REGION }}
