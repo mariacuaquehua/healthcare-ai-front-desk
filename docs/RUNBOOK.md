@@ -80,7 +80,7 @@ python3 -m scripts.ingest_demo_content --via-api $BASE_URL
 pytest -q
 ```
 
-Expected: all tests pass (237 at the time of writing).
+Expected: all tests pass (244 at the time of writing).
 
 ```bash
 python -m eval.run_evals

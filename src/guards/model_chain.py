@@ -16,11 +16,15 @@ model — for a safety classifier, a malformed answer is a failed answer.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Callable, TypeVar
 
 from src.observability.cost import record_usage_from_response
 from src.observability.fallbacks import DETERMINISTIC, record_fallback
+from src.observability.timings import timed
+
+logger = logging.getLogger("healthcare_ai_front_desk.model_chain")
 
 T = TypeVar("T")
 
@@ -64,6 +68,39 @@ def model_chain(primary: str, fallback: str | None) -> list[str]:
     return [primary] + ([fallback] if fallback and fallback != primary else [])
 
 
+# Models that rejected the thinking setting once (an older model, or one that
+# cannot lower it): later calls skip it instead of paying a failed request.
+_NO_THINKING_CONFIG: set[str] = set()
+
+
+def _thinking_config() -> dict | None:
+    """KNOWN_GAPS §16: these calls classify and return a small JSON object;
+    the model's internal reasoning ("thinking", on by default in recent
+    Gemini Flash models) only adds latency. GEMINI_THINKING_LEVEL ("minimal"
+    by default; empty = the model's default)."""
+    from src.app.config import get_settings  # deferred: config imports nothing from here
+
+    level = get_settings().gemini_thinking_level.strip()
+    return {"thinking_level": level.upper()} if level else None
+
+
+def _generate(client, model: str, prompt: str, base_config: dict, thinking: dict | None):
+    if thinking is None or model in _NO_THINKING_CONFIG:
+        config = base_config
+    else:
+        config = {**base_config, "thinking_config": thinking}
+    try:
+        return client.models.generate_content(model=model, contents=prompt, **({"config": config} if config else {}))
+    except Exception as exc:  # noqa: BLE001
+        if config is base_config or "thinking" not in str(exc).lower():
+            raise
+        # The model refused the thinking setting: same call without it, and
+        # remember, so the fallback chain is not triggered by a config issue.
+        logger.warning("model %s rejected thinking_config; retrying without it", model)
+        _NO_THINKING_CONFIG.add(model)
+        return client.models.generate_content(model=model, contents=prompt, **({"config": base_config} if base_config else {}))
+
+
 def generate_with_fallback(
     *,
     client,
@@ -80,10 +117,12 @@ def generate_with_fallback(
     json_output=True asks the model for application/json (structured output),
     so it answers with a bare JSON object instead of a fenced block."""
     last_error: BaseException | None = None
-    extra = {"config": {"response_mime_type": "application/json"}} if json_output else {}
+    base_config: dict = {"response_mime_type": "application/json"} if json_output else {}
+    thinking = _thinking_config()
     for index, model in enumerate(models):
         try:
-            response = client.models.generate_content(model=model, contents=prompt, **extra)
+            with timed(f"model.{component}"):
+                response = _generate(client, model, prompt, base_config, thinking)
             record_usage_from_response(model, response, prompt_text=prompt)  # INC-131, even if parse fails
             return parse(response), model
         except Exception as exc:  # noqa: BLE001 — any failure moves down the chain

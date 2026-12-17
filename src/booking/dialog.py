@@ -59,6 +59,7 @@ from src.booking.patients import PatientDirectory
 from src.booking.policy import sms_sentence, spoken_reason
 from src.booking.scheduling import BookingWriter
 from src.booking.tools import LocalSchedulingTools, SchedulingTools
+from src.observability.timings import timed
 
 logger = logging.getLogger("healthcare_ai_front_desk.booking")
 
@@ -296,7 +297,8 @@ class BookingFlow:
         return DialogReply(text=text, step=step, done=False)
 
     def _on_name(self, dialog: BookingDialog, raw_text: str) -> DialogReply:
-        name = self._identity.full_name(raw_text)
+        with timed("booking.identity"):
+            name = self._identity.full_name(raw_text)
         if name is None:
             return self._retry(dialog, "retry_name", "Sorry, I didn't catch that. Please tell me your first and last name.")
         dialog.first_name, dialog.last_name = name
@@ -305,12 +307,14 @@ class BookingFlow:
         return DialogReply(text="Thank you. And what is your date of birth?", step="ask_dob", done=False)
 
     def _on_date_of_birth(self, dialog: BookingDialog, practice_id: str, raw_text: str) -> DialogReply:
-        dob = self._identity.date_of_birth(raw_text, self._today())
+        with timed("booking.identity"):
+            dob = self._identity.date_of_birth(raw_text, self._today())
         if dob is None:
             return self._retry(
                 dialog, "retry_dob", "Sorry, I didn't catch that. What is your date of birth, for example March 14, 1990?"
             )
-        matches = self._patients.find(practice_id, dialog.first_name or "", dialog.last_name or "", dob)
+        with timed("booking.patient_lookup"):
+            matches = self._patients.find(practice_id, dialog.first_name or "", dialog.last_name or "", dob)
         # The name and birth date are not needed after the lookup: forget them.
         dialog.first_name = dialog.last_name = None
         dialog.lookups += 1
@@ -404,7 +408,8 @@ class BookingFlow:
     def _book(
         self, dialog: BookingDialog, practice_id: str, slot: Slot, caller_phone_number: str | None
     ) -> DialogReply:
-        result = self._tools.book(practice_id=practice_id, patient_id=dialog.patient_id or "", reason=dialog.reason, slot=slot)
+        with timed("booking.write"):
+            result = self._tools.book(practice_id=practice_id, patient_id=dialog.patient_id or "", reason=dialog.reason, slot=slot)
         if result.status == "slot_taken":
             # Someone took the time during the call. Offer the next ones; a
             # conflict is not the caller's "no", so it does not use a round.

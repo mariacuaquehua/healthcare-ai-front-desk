@@ -194,9 +194,43 @@ def test_guards_request_json_output_from_the_model():
     post_guard = _vertex_post_guard({"primary": '{"clinical_advice_detected": false, "reason": "x"}'})
     post_guard.review("Hi, this is an AI assistant. We open at 9am.")
 
-    expected = {"response_mime_type": "application/json"}
+    # KNOWN_GAPS §16: minimal thinking for these classification calls.
+    expected = {"response_mime_type": "application/json", "thinking_config": {"thinking_level": "MINIMAL"}}
     assert guard._client.models.configs == [expected]
     assert post_guard._client.models.configs == [expected]
+
+
+def test_a_model_that_rejects_the_thinking_setting_is_retried_without_it():
+    """A config problem must not trigger the fallback chain (and its alert):
+    the same model is retried once without thinking_config, and remembered."""
+
+    class _RejectsThinking(_FakeModels):
+        def generate_content(self, *, model, contents, config=None):
+            if config and "thinking_config" in config:
+                self.configs.append(config)
+                raise ValueError("400 INVALID_ARGUMENT: thinking_level is not supported for this model")
+            return super().generate_content(model=model, contents=contents, config=config)
+
+    events = start_turn_fallbacks()
+    client = SimpleNamespace(models=_RejectsThinking({"old-model": _GUARD_JSON}))
+    for _ in range(2):
+        _, model = generate_with_fallback(
+            client=client, models=["old-model"], prompt="p", component="guard", parse=lambda r: r.text, json_output=True
+        )
+        assert model == "old-model"
+    assert events == []
+    # First call: rejected + retried; second call: straight without thinking.
+    assert [("thinking_config" in c) for c in client.models.configs] == [True, False, False]
+
+
+def test_template_text_skips_the_post_guard_judge_but_not_the_checks():
+    post_guard = _vertex_post_guard({"primary": '{"clinical_advice_detected": true, "reason": "x"}'})
+    decision = post_guard.review("Thank you. And what is your date of birth?", is_first_turn=True, model_written=False)
+    assert post_guard._client.models.calls == []  # no judge call
+    assert decision.approved is True
+    assert "missing_ai_disclosure_injected" in decision.violations  # deterministic checks still ran
+    blocked = post_guard.review("That doesn't sound serious, it's probably just a canker sore.", model_written=False)
+    assert blocked.approved is False  # the regex still blocks clinical advice
 
 
 # --- the ADK scheduler --------------------------------------------------------------------

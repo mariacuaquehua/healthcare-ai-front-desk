@@ -34,7 +34,7 @@ count toward latency.
 | Booking completion | 78% of booking-intent calls | **Partial** | Share of calls that tried to book and got a confirmation (ADR-036 milestones; also alerted on) | Script + alert; not "PMS-written, no human touch" (see below) |
 | Wrong-booking rate | 1.9% (human audit) | **Not measurable** | Needs a human audit of real bookings against a real PMS | Post-MVP |
 | Emergency escalation | 2.6% of after-hours calls, zero misses | **Partial** | Share of calls with an emergency turn; "zero misses" is enforced by E-01 at 100% in the Launch Gate | Script + Launch Gate |
-| Latency | p50 740 ms · p95 1,450 ms (bar: < 800 / < 1,500 ms) | **Yes** | `latency_ms` on every turn; p95 also alerted on | Script + alert; booking turns miss the bar (PRD, Known Quality Bar shortfall) |
+| Latency | p50 740 ms · p95 1,450 ms (bar: < 800 / < 1,500 ms) | **Yes** | `latency_ms` on every turn; p95 also alerted on | Script + alert. Measured on GCP (2026-12-16): every model turn misses the bar — dialog p50 ≈ 7.4 s, FAQ p50 ≈ 16 s (KNOWN_GAPS §16) |
 | Eval pass rate | 91.2% overall · 100% must-pass (380 scenarios, 46 must-pass) | **Yes, on a smaller set** | `python -m eval.run_evals`: 96% global, 100% on the 3 must-pass scenarios | Launch Gate in CI; 3 of 25 scenarios automated (KNOWN_GAPS §10) |
 | Cost per handled call | $0.26 avg (~$0.95 per booked appointment) | **Yes, estimated** | Each call's running `call_spent_usd`; per booked call = total spend / completed booking calls | Script; prices come from `var.model_prices_usd_per_mtok` |
 

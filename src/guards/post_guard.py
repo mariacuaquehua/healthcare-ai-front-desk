@@ -80,7 +80,12 @@ class PostGuard(Protocol):
         *,
         channel: Literal["voice", "sms"] = "voice",
         is_first_turn: bool = False,
-    ) -> PostGuardDecision: ...
+        model_written: bool = True,
+    ) -> PostGuardDecision:
+        """`model_written=False`: the text is a fixed template the code
+        built (dialog questions, handoffs, confirmations) — the deterministic
+        checks still run, the model judge is skipped (KNOWN_GAPS §16)."""
+        ...
 
 
 class FakePostGuard:
@@ -96,6 +101,7 @@ class FakePostGuard:
         *,
         channel: Literal["voice", "sms"] = "voice",
         is_first_turn: bool = False,
+        model_written: bool = True,  # no model judge here: always the same checks
     ) -> PostGuardDecision:
         violations: list[str] = []
         text = response_text
@@ -163,6 +169,7 @@ class VertexAIPostGuard:
         *,
         channel: Literal["voice", "sms"] = "voice",
         is_first_turn: bool = False,
+        model_written: bool = True,
     ) -> PostGuardDecision:
         # The deterministic pass ALWAYS runs first — if the regex already
         # blocks, there is no need to spend a Gemini call.
@@ -170,6 +177,12 @@ class VertexAIPostGuard:
         if not fake_decision.approved:
             return PostGuardDecision(
                 approved=False, final_text=fake_decision.final_text, violations=fake_decision.violations, backend=type(self).__name__
+            )
+        if not model_written:
+            # Fixed template text the code built: no model wrote it, so there
+            # is nothing for the clinical-advice judge to catch (§16).
+            return PostGuardDecision(
+                approved=True, final_text=fake_decision.final_text, violations=fake_decision.violations, backend=type(self).__name__
             )
 
         try:

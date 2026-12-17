@@ -129,6 +129,7 @@ eleven build phases: `Redactor`/`CloudDLPRedactor`, `GuardModel`/
 | ADR-038 | Booking identifies the caller first: multi-turn dialog (name → DOB → BigQuery `patients` registry, hash only → offer 2 times → book via the ledger keyed by `patient_id` + reason). Two model calls per turn: the Guard (safety) and an intent agent that decides the action, reason and slot choice, knowing the dialog stage. Cloud DLP extracts name and DOB; no generative model sees them. New callers go to staff |
 | ADR-039 | CD: `deploy.yml` runs after CI passes on `main`, builds the image tagged with the commit SHA and deploys the service and the job. Workload Identity Federation (no keys; only this repository on `main`); the deployer can push images and deploy these two resources only. Terraform stays manual |
 | ADR-040 | The booking dialog is the MCP client: on Cloud Run it finds times, books and texts through the FastMCP tools over loopback MCP (`src/booking/tools.py`); in-process in tests. An MCP failure falls back in-process and is recorded as a `model_fallback` |
+| ADR-041 | Latency: per-step `timings_ms` in `turn_telemetry`; minimal thinking on Guard, intent and Post-Guard judge; no judge on template text; Guard and intent agent in parallel (the intent is read only after the Guard, never on an emergency) |
 
 ## Security & compliance posture
 

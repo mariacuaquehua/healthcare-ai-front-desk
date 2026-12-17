@@ -13,7 +13,7 @@ with **no network access** and **no `terraform` binary**, so most of `src/`
 and all of `infra/` could only be syntax-checked. That is no longer the
 case:
 
-- **Tests and evals:** the full `pytest` suite (237 tests) and
+- **Tests and evals:** the full `pytest` suite (244 tests) and
   `python -m eval.run_evals` (Launch Gate: GO) pass against the real
   installed dependencies.
 - **Infrastructure:** `infra/` passes `terraform validate` and was applied
@@ -32,8 +32,8 @@ Still **never executed** against a live service:
   in GCP the booking path uses `FakeBookingWriter`.
 - The fallbacks of the ADR-038 intent agent and DLP identity extraction,
   and the concurrent final answers in the dialog (§15). The main paths
-  were verified on GCP. The dialog's MCP tool calls (ADR-040, §12) have
-  not run on GCP yet; they are tested over real Streamable HTTP in CI.
+  were verified on GCP, and so were the dialog's MCP tool calls (ADR-040,
+  §12); the fallback from MCP to in-process tools is tested in CI only.
 - `vector_index_ddl()` (BigQuery `CREATE VECTOR INDEX`) — it only pays off
   with real document volume.
 - Most alerts in `infra/monitoring.tf` FIRING on a real problem. All are
@@ -419,9 +419,12 @@ is not called by the dialog (a handoff is the reply itself).
   fallback, and the fallback to in-process tools when the server is
   unreachable (recorded as `model_fallback`, component `scheduling_tools`).
 - **Verified on GCP (2026-12-15), before ADR-038:** the Gemini booking
-  agent choosing and calling the tools. **ADR-040 has not run on GCP yet**
-  (needs the `BOOKING_TOOLS_TRANSPORT` apply and the new image); check
-  `turn_telemetry.booking_tools = "mcp"` (RUNBOOK §4.4).
+  agent choosing and calling the tools.
+- **Verified on GCP (2026-12-16), ADR-040:** with
+  `BOOKING_TOOLS_TRANSPORT=mcp` applied and the image deployed by CD, a
+  booking through the simulator completed with the dialog calling the MCP
+  tools (`turn_telemetry.booking_tools = "mcp"`, RUNBOOK §4.4). The
+  in-process fallback has not been triggered on GCP (CI only).
 - **In-process fallback:** if the MCP call fails, the booking still
   completes through the same policy code, so a broken MCP layer shows up
   only as `model_fallback` events and the fallback alert, not as failed
@@ -539,9 +542,11 @@ what is not:
   preference for other times ("Thursday afternoon") and a question in the
   middle of the booking answered with the dialog resumed; an unregistered
   caller retried once and handed to staff.
+- **Also seen on GCP:** an ambiguous record (`handoff_ambiguous` in
+  `turn_telemetry`, 2026-12-16).
 - **Not verified on GCP yet:** the parallel final answers of RUNBOOK §4.12
-  in the dialog form, the inactive and ambiguous records, and the DLP and
-  intent-agent fallbacks (simulated in CI only).
+  in the dialog form, the inactive record, and the DLP and intent-agent
+  fallbacks (simulated in CI only).
 - **Cost and latency.** The intent agent is one more Gemini call on every
   non-emergency turn (an FAQ turn is now Guard + intent + answer = 3), and
   DLP adds one `inspect_content` on the two identification turns. A booking
@@ -575,3 +580,62 @@ what is not:
   and simple preferences only. Each fallback is a `model_fallback` line
   (`component=intent_router` or `identity_extractor`) and counts toward the
   existing fallback alert.
+
+## 16. Latency misses the Quality Bar on every model turn (measured)
+
+Quality Bar §5 asks for p50 < 800 ms and p95 < 1,500 ms per turn. Measured
+on GCP from `turn_telemetry.latency_ms` (7 days to 2026-12-16):
+
+| Turns | n | Result |
+|---|---|---|
+| Booking dialog, current version (ADR-038/040) | 14 | p50 ≈ 7.4 s, slowest 18.6 s |
+| — identification (`ask_name`, `ask_dob`, retries) | 9 | ≈ 5–6 s (one cold start at 11.8 s) |
+| — registry lookup (`offer`, `not_found_retry`, `handoff_*`) | 4 | 7.5–13.7 s |
+| — booking write (`booked`) | 1 | 18.6 s |
+| FAQ, previous version | 17 | p50 ≈ 16 s, p95 ≈ 25 s |
+| Emergency | 1 | 6.3 s |
+| Handoffs with no model call (per-call budget) | 13 | < 20 ms |
+
+Small samples, measured from a simulator, with cold starts included — but
+an order of magnitude off the target, not a rounding error. Earlier docs
+said only booking turns would miss; that was wrong.
+
+Why, in order of weight:
+
+- **Three sequential model calls per turn** — Guard, intent agent, then
+  the Post-Guard judge — ≈ 5 s together. The judge also reviews the
+  dialog's fixed template text, which no model wrote.
+- **Cloud DLP** on the identification turns, the **BigQuery registry
+  lookup** after the date of birth, and **2–3 ledger DML statements**
+  (~1–2 s each) on the booking turn.
+- **Cold starts:** `cloud_run_min_instances = 0` (no idle cost).
+- ADR-040's loopback MCP calls are milliseconds, not visible at this scale.
+
+Known fixes, post-MVP, roughly by gain: skip the Post-Guard judge on
+template text (the regex pass still runs); run the Guard and the intent
+agent in parallel (the intent is discarded on an emergency); one warm
+instance (`cloud_run_min_instances = 1`, an idle cost); Firestore for the
+ledger (ADR-029); a streaming voice stack that speaks while it thinks.
+
+**Applied (ADR-041, 2026-12-16) — not yet measured on GCP:**
+
+- `turn_telemetry.timings_ms`: milliseconds per step (`redact`, `guard`,
+  `intent`, `faq`, `booking`, `booking.identity`, `booking.patient_lookup`,
+  `booking.write`, `mcp.<tool>`, `model.<component>`, `post_guard`). Steps
+  overlap by design (the intent runs during the guard; `model.*`, `mcp.*`
+  and `booking.*` are inside their step).
+- Minimal thinking (`thinking_config.thinking_level = MINIMAL`,
+  `GEMINI_THINKING_LEVEL`) on the Guard, intent agent and Post-Guard judge.
+  A model that rejects it is retried once without it and remembered, so a
+  config mismatch never triggers the fallback chain. The ADK FAQ composer
+  is unchanged (measure it first: `timings_ms.faq`).
+- The Post-Guard judge runs only on model-composed text (FAQ answers with
+  sources); templates still get the regex, the disclosure and the DLP
+  output redaction.
+- The Guard and the intent agent run in parallel when the intent agent is
+  model-backed (`PARALLEL_GUARD_AND_INTENT`). On an emergency the intent is
+  not awaited; its tokens may be priced after the turn (a small cost
+  under-count on emergency turns only).
+
+Not applied: `cloud_run_min_instances = 1` (an always-on cost; set it in
+`terraform.tfvars` to remove cold starts) and Firestore for the ledger.
