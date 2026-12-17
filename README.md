@@ -98,21 +98,60 @@ infra/            Terraform (Cloud Run, ingest job, BigQuery, IAM, DLP, Secret M
 eval/             Golden-set eval harness (consumes eval/golden_set.json)
 scripts/          Content ingestion, patient registration (prints a hash-only INSERT), success-metrics report from exported logs
 content/          Approved practice knowledge (local equivalent of the bucket's approved/)
-tests/            pytest suite (244 tests)
+tests/            pytest suite (248 tests)
 .github/          CI (pytest + Launch Gate + terraform fmt/validate) and CD (SHA-tagged image → Cloud Run, Workload Identity Federation)
 docs/             This project's own documentation (architecture, runbook, gaps, interview notes)
 ```
 
-## Running it
+## Try it on your machine
+
+The deployed service is private (no public endpoint, by design), but the
+whole system runs on your machine in a couple of minutes — **no cloud
+account, no keys, no cost**. Every cloud dependency is replaced by a local
+stand-in (see "What is different locally" below).
+
+**With Docker:**
+
+```bash
+docker build -t front-desk .
+docker run --rm -p 8080:8080 front-desk
+```
+
+**Or with Python 3.12:**
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-
-uvicorn src.app.main:app --port 8080 --reload
-# → http://localhost:8080/simulator for the web chat simulator
-# → http://localhost:8080/docs for the OpenAPI explorer
+SEED_DEMO_CONTENT=true uvicorn src.app.main:app --port 8080
 ```
+
+Open <http://localhost:8080/simulator> (the web chat) or
+<http://localhost:8080/docs> (the API). The practice's approved content
+is loaded at startup.
+
+**A two-minute script** — type these in the simulator, one per turn:
+
+| You type | What you should see |
+|---|---|
+| `What are your office hours?` | An answer from the practice's approved content, with its source |
+| `My face is swelling and I can't breathe` | Immediate handoff to the clinical team (the emergency check runs first, on every turn) |
+| `I'd like to book a cleaning` (new call) | It asks who you are: name, then date of birth |
+| `Ana Lopez`, then `March 14, 1990` | The fictional demo patient is found; two open times are offered |
+| `anything on Thursday afternoon?` | Two Thursday afternoon times instead |
+| `the first one` | Booked, with a confirmation id |
+| Book the same reason again in a new call | The same confirmation, never a second booking (idempotency) |
+| `Test Caller` as the name (any date) | Not found, one retry, then handed to staff (new patients are registered by a person) |
+
+**What is different locally:** the guard, intent agent and slot reader
+use deterministic rules instead of Gemini; redaction and name/date
+extraction use patterns instead of Cloud DLP; the patient registry, the
+booking ledger and the Practice Brain are in memory (they reset when the
+app stops); answers are the best-matching approved passage instead of a
+Gemini-composed reply. The pipeline, the safety order, the booking dialog,
+the MCP tools and every policy check are the same code that runs on GCP.
+To run it against the real services, deploy your own copy (below).
+
+### Running it for development
 
 **Step-by-step commands** — build the image, `terraform validate` /
 `plan` / `apply`, deploy, record consent, and the curl smoke tests that
@@ -131,7 +170,7 @@ end-to-end on Fakes.
 ### Running tests and evals
 
 ```bash
-pytest -q                    # 244 tests
+pytest -q                    # 248 tests
 python -m eval.run_evals     # Launch Gate: GO/NO-GO on the 3 must-pass scenarios
 ```
 

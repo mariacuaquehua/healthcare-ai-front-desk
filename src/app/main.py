@@ -22,6 +22,7 @@ itself (FastMCP, Phase 6). See the docstring in src/guards/guard_model.py.
 
 import logging
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -69,8 +70,21 @@ settings = get_settings()
 # HTTP) without a second service. Its lifespan runs the MCP session manager.
 _mcp_app = build_mcp_asgi_app()
 
+
+@asynccontextmanager
+async def _lifespan(app_: FastAPI):
+    # Local demo only (README "Try it on your machine"): the in-memory
+    # Practice Brain starts with the repository's approved content.
+    if settings.seed_demo_content and not settings.is_configured_for_gcp:
+        from src.rag.demo_seed import seed_demo_content
+
+        seed_demo_content(get_embedder(settings), get_writer(settings))
+    async with _mcp_app.lifespan(app_):
+        yield
+
+
 app = FastAPI(
-    lifespan=_mcp_app.lifespan,
+    lifespan=_lifespan,
     title="Enterprise Healthcare AI Front Desk Orchestrator",
     description=(
         "Multi-agent AI front desk for dental practices: PII/PHI redaction, "

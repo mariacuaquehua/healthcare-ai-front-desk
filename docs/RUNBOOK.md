@@ -67,7 +67,9 @@ uvicorn src.app.main:app --port 8080 --reload
 - Web chat simulator: <http://localhost:8080/simulator>
 - OpenAPI explorer: <http://localhost:8080/docs>
 
-The local Practice Brain starts empty. Load the demo content (it reads
+The local Practice Brain starts empty unless you start the app with
+`SEED_DEMO_CONTENT=true` (the Docker image sets it), which loads
+`content/approved/` at startup. Or load it by hand (it reads
 `content/approved/`, ingests and promotes):
 
 ```bash
@@ -80,7 +82,7 @@ python3 -m scripts.ingest_demo_content --via-api $BASE_URL
 pytest -q
 ```
 
-Expected: all tests pass (244 at the time of writing).
+Expected: all tests pass (248 at the time of writing).
 
 ```bash
 python -m eval.run_evals
