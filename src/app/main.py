@@ -55,6 +55,7 @@ from src.app.rate_limit import TurnRateLimiter, get_turn_rate_limiter
 from src.mcp_server.server import build_mcp_asgi_app
 from src.observability.cost import price_turn, start_turn_usage
 from src.observability.fallbacks import DETERMINISTIC, start_turn_fallbacks
+from src.observability.timings import start_turn_timings
 from src.observability.logging_context import configure_structured_logging, new_request_id, set_request_id
 from src.observability.metrics import MetricsSink, get_metrics_sink
 
@@ -565,6 +566,7 @@ def turn(
 
     usage = start_turn_usage()
     fallbacks = start_turn_fallbacks()  # INC-123
+    timings = start_turn_timings()  # KNOWN_GAPS §16: where the turn's time went
     start = time.perf_counter()
     if budget_cap_hit:
         # call_ref, never the call id, phone or caller text (minimum necessary).
@@ -627,6 +629,11 @@ def turn(
                 "channel": body.channel,
                 "backend": result.orchestrator_backend,
                 "latency_ms": round(latency_ms, 1),
+                # Per step, ms (redact, guard, intent, faq, booking.*, mcp.*,
+                # model.<component>, post_guard). Steps overlap: the intent
+                # runs in parallel with the guard, and model.* / mcp.* /
+                # booking.* are inside their step.
+                "timings_ms": dict(timings),
                 "over_p95_target": latency_ms > current_settings.latency_p95_target_ms,
                 "est_cost_usd": cost.est_cost_usd,
                 "input_tokens": cost.input_tokens,

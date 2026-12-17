@@ -98,7 +98,7 @@ infra/            Terraform (Cloud Run, ingest job, BigQuery, IAM, DLP, Secret M
 eval/             Golden-set eval harness (consumes eval/golden_set.json)
 scripts/          Content ingestion, patient registration (prints a hash-only INSERT), success-metrics report from exported logs
 content/          Approved practice knowledge (local equivalent of the bucket's approved/)
-tests/            pytest suite (237 tests)
+tests/            pytest suite (244 tests)
 .github/          CI (pytest + Launch Gate + terraform fmt/validate) and CD (SHA-tagged image → Cloud Run, Workload Identity Federation)
 docs/             This project's own documentation (architecture, runbook, gaps, interview notes)
 ```
@@ -131,7 +131,7 @@ end-to-end on Fakes.
 ### Running tests and evals
 
 ```bash
-pytest -q                    # 237 tests
+pytest -q                    # 244 tests
 python -m eval.run_evals     # Launch Gate: GO/NO-GO on the 3 must-pass scenarios
 ```
 
@@ -248,7 +248,7 @@ This project is deliberately honest about what is incomplete or
 unverified. The full list — with reasoning for each — is in
 [`docs/KNOWN_GAPS.md`](docs/KNOWN_GAPS.md). Headlines:
 
-- Booking idempotency is persistent (BigQuery `idempotency_ledger`, keyed by patient + reason), but each booking turn pays ~2–4 s of DML, so booking turns miss the p95 latency target.
+- Latency misses the Quality Bar on every turn that calls a model (measured on GCP: booking-dialog p50 ≈ 7.4 s, FAQ p50 ≈ 16 s, against p95 < 1.5 s): three sequential model calls per turn, DLP and BigQuery on booking turns, and cold starts. The fixes are known and post-MVP (KNOWN_GAPS §16).
 - The confirmation SMS passes a real consent check, but delivery is simulated (`sms_delivery: "simulated"`): no SMS provider is connected.
 - Approving content publishes it on the next weekly job run; the only automated check before publication is "not empty".
 - CI runs `pytest`, the Launch Gate and `terraform validate` on every push; CD (`deploy.yml`, Workload Identity Federation) builds and deploys the image after CI passes on `main`, but Terraform is still applied by hand and there is no post-deploy smoke test or approval step (KNOWN_GAPS §7).
@@ -282,7 +282,8 @@ for real:
 - The patient-identification booking dialog and the intent agent
   (ADR-038), which replaced the MCP booking agent in `/agents/turn`, were
   tested on GCP: a full booking, a preference for other times, a question
-  in the middle of a booking, and an unregistered caller.
+  in the middle of a booking, and an unregistered caller. Since ADR-040 the
+  dialog books through the MCP tools, also verified on GCP.
 
 Getting there surfaced real deployment bugs that are documented in
 [`infra/README.md`](infra/README.md#deployment-notes): Gemini 2.5 models

@@ -102,6 +102,15 @@ class Settings(BaseSettings):
     # over the MCP protocol to this same app's /mcp/ (loopback; Cloud Run sets
     # it through Terraform); "local" = in-process (tests, evals, local runs).
     booking_tools_transport: Literal["local", "mcp"] = "local"
+
+    # KNOWN_GAPS §16: the Guard, the intent agent and the Post-Guard judge
+    # classify; the model's internal reasoning only adds latency. Sent as
+    # thinking_config.thinking_level ("minimal", "low", ...); empty = the
+    # model's default. A model that rejects it is retried without it.
+    gemini_thinking_level: str = "minimal"
+    # KNOWN_GAPS §16: run the Guard and the intent agent at the same time
+    # (the intent is discarded on an emergency).
+    parallel_guard_and_intent: bool = True
     mcp_server_url: str = "http://127.0.0.1:8080/mcp/"
     mcp_tool_timeout_seconds: float = 10.0
 

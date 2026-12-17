@@ -40,6 +40,8 @@ of one is answered and the dialog picks up where it was.
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextvars
 import logging
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
@@ -68,6 +70,11 @@ from src.guards.post_guard import PostGuard
 from src.guards.redaction import Redactor
 from src.observability.cost import record_usage_from_response
 from src.observability.fallbacks import DETERMINISTIC, record_fallback
+from src.observability.timings import timed
+
+# KNOWN_GAPS §16: the intent agent's model call runs here while the Guard
+# runs on the request thread. Shared by every turn of the instance.
+_INTENT_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="intent")
 from src.rag.embedder import Embedder
 from src.rag.practice_brain import PracticeBrainWriter
 
@@ -255,11 +262,20 @@ def _finalize(
     booking_step: str | None = None,
     intent: TurnIntent | None = None,
     booking_tools: str | None = None,
+    model_written: bool = False,
 ) -> TurnResult:
     """Single exit point of handle_turn in both orchestrators — NO branch
     builds a TurnResult directly; all of them go through here, so it is
-    impossible to return a response without passing the Post-Guard."""
-    decision = post_guard.review(raw_response_text, channel=channel, is_first_turn=is_first_turn)
+    impossible to return a response without passing the Post-Guard.
+
+    `model_written` is True only when a model composed the text (the FAQ
+    answer); every other branch returns fixed text the code built, and the
+    Post-Guard skips its model judge for it (KNOWN_GAPS §16) — the
+    deterministic checks always run."""
+    with timed("post_guard"):
+        decision = post_guard.review(
+            raw_response_text, channel=channel, is_first_turn=is_first_turn, model_written=model_written
+        )
     return TurnResult(
         redacted_text=redacted_text,
         route=route,
@@ -306,7 +322,9 @@ class _Orchestrator:
         intent_router: IntentRouter | None,
         identity: IdentityExtractor | None,
         tools: SchedulingTools | None = None,
+        parallel_guard_and_intent: bool = True,
     ) -> None:
+        self._parallel = parallel_guard_and_intent
         self._redactor = redactor
         self._guard = guard
         self._embedder = embedder
@@ -328,8 +346,21 @@ class _Orchestrator:
         is_first_turn: bool = True,
         call_state: CallState | None = None,
     ) -> TurnResult:
-        redacted = self._redactor.redact(caller_text)
-        decision = self._guard.classify(redacted)
+        with timed("redact"):
+            redacted = self._redactor.redact(caller_text)
+        dialog = getattr(call_state, "booking_dialog", None)
+        context = DialogContext.of(dialog)
+
+        # KNOWN_GAPS §16: with a model-backed intent agent, its call starts
+        # now, in parallel with the Guard. The Guard's decision still comes
+        # first in what happens next: on an emergency the intent is never
+        # used (ADR-012: no agent decides around the Guard).
+        try_model = getattr(self._intent_router, "try_model", None)
+        early_intent = None
+        if self._parallel and try_model is not None:
+            early_intent = _INTENT_POOL.submit(contextvars.copy_context().run, try_model, redacted, context)
+        with timed("guard"):
+            decision = self._guard.classify(redacted)
         common = dict(
             post_guard=self._post_guard,
             redacted_text=redacted,
@@ -343,17 +374,24 @@ class _Orchestrator:
         if decision.emergency:
             if call_state is not None:
                 call_state.booking_dialog = None
+            # The parallel intent call (if any) is not awaited: an emergency
+            # answer never waits for it. Its tokens may land after this
+            # turn's cost is priced (a small under-count on emergencies).
             return _finalize(
                 **common, route="emergency", reason=decision.reason, raw_response_text=_EMERGENCY_TEXT, sources=[]
             )
 
         # 2. The intent agent decides the action, knowing where the call is.
-        dialog = getattr(call_state, "booking_dialog", None)
-        intent = self._intent_router.route(redacted, decision, DialogContext.of(dialog))
+        with timed("intent"):
+            if early_intent is not None:
+                intent = early_intent.result() or self._intent_router.fallback_route(redacted, decision, context)
+            else:
+                intent = self._intent_router.route(redacted, decision, context)
 
         # 3. Route.
         if intent.intent == "faq":
-            text, sources = self._answer_faq(practice_id, redacted)
+            with timed("faq"):
+                text, sources = self._answer_faq(practice_id, redacted)
             booking = {}
             if dialog is not None:
                 # A question in the middle of a booking: answer it, then ask
@@ -367,13 +405,13 @@ class _Orchestrator:
                 raw_response_text=text,
                 sources=sources,
                 intent=intent,
+                # With sources, a model composed the answer from them; with
+                # none, the reply is the fixed "no approved answer" text.
+                model_written=bool(sources),
                 **booking,
             )
-        return _finalize(
-            **common,
-            sources=[],
-            intent=intent,
-            **_booking_branch(
+        with timed("booking"):
+            booking = _booking_branch(
                 flow=self._booking_flow,
                 call_state=call_state,
                 practice_id=practice_id,
@@ -381,8 +419,8 @@ class _Orchestrator:
                 caller_phone_number=caller_phone_number,
                 guard_reason=decision.reason,
                 intent=intent,
-            ),
-        )
+            )
+        return _finalize(**common, sources=[], intent=intent, **booking)
 
 
 class FakeSchedulerOrchestrator(_Orchestrator):
@@ -461,6 +499,7 @@ class ADKSchedulerOrchestrator(_Orchestrator):
         intent_router: IntentRouter | None = None,  # ADR-038: Gemini decides the action
         identity: IdentityExtractor | None = None,  # ADR-038: Cloud DLP extracts name + DOB
         tools: SchedulingTools | None = None,  # ADR-040: the MCP tools on Cloud Run
+        parallel_guard_and_intent: bool = True,  # KNOWN_GAPS §16
     ) -> None:
         # Deferred import: google-adk is not loaded if this class is unused
         # (see get_orchestrator() below). API verified against ADK Python 2.x:
@@ -474,6 +513,7 @@ class ADKSchedulerOrchestrator(_Orchestrator):
             redactor=redactor, guard=guard, embedder=embedder, writer=writer, booking_writer=booking_writer,
             consent_gate=consent_gate, post_guard=post_guard, top_k=top_k, patients=patients, slots=slots,
             intent_router=intent_router, identity=identity, tools=tools,
+            parallel_guard_and_intent=parallel_guard_and_intent,
         )
 
         # INC-123: one agent + runner per pinned model, tried in order. The
@@ -586,6 +626,7 @@ def get_orchestrator(
             intent_router=intent_router,
             identity=identity,
             tools=tools,
+            parallel_guard_and_intent=settings.parallel_guard_and_intent,
         )
     return FakeSchedulerOrchestrator(
         redactor, guard, embedder, writer, booking_writer, consent_gate, post_guard,

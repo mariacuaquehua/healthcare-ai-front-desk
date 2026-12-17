@@ -190,6 +190,16 @@ class GeminiIntentRouter:
         self._fallback = fallback or RuleIntentRouter()
 
     def route(self, redacted_text: str, guard: GuardDecision, context: DialogContext) -> TurnIntent:
+        return self.try_model(redacted_text, context) or self.fallback_route(redacted_text, guard, context)
+
+    def fallback_route(self, redacted_text: str, guard: GuardDecision, context: DialogContext) -> TurnIntent:
+        return self._fallback.route(redacted_text, guard, context)
+
+    def try_model(self, redacted_text: str, context: DialogContext) -> TurnIntent | None:
+        """The model's decision, or None when every model failed (already
+        recorded as a fallback). Needs no Guard decision — only the rules
+        fallback does — so the orchestrator can run it at the same time as
+        the Guard (KNOWN_GAPS §16)."""
         from src.guards.model_chain import AllModelsFailed, generate_with_fallback
 
         options = "\n".join(f"{i}. {slot.spoken()}" for i, slot in enumerate(context.offered, start=1))
@@ -209,7 +219,7 @@ class GeminiIntentRouter:
             )
             return replace(intent, decided_by=model)
         except AllModelsFailed:
-            return self._fallback.route(redacted_text, guard, context)
+            return None
 
 
 def get_intent_router(settings) -> IntentRouter:

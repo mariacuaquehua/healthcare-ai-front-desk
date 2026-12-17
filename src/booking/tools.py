@@ -34,6 +34,7 @@ from src.booking.consent import ConsentGate
 from src.booking.policy import BookingResult, book_slot
 from src.booking.scheduling import AppointmentConfirmation, BookingWriter
 from src.observability.fallbacks import record_fallback
+from src.observability.timings import timed
 
 logger = logging.getLogger("healthcare_ai_front_desk.booking")
 
@@ -109,7 +110,8 @@ class McpSchedulingTools:
                 result = await client.call_tool(tool, arguments)
                 return result.structured_content or {}
 
-        return _run(call)
+        with timed(f"mcp.{tool}"):
+            return _run(call)
 
     def _fallback(self, operation: str, error: BaseException) -> None:
         record_fallback(component="scheduling_tools", from_model="mcp", to_model="local", error=error)
