@@ -1,9 +1,9 @@
 """
 Phase 8 — Real PMS integration (Open Dental).
 
-From the PearlDesk case (§7.3): "Open Dental 44% of our locations (open,
-documented API — full read/write; the reason it was our first
-integration)." It is the only PMS in the case with a public API, so it is
+In the reference case, Open Dental runs 44% of the locations and is the
+first integration because of its open, documented API (full read/write).
+It is the only PMS in the case with a public API, so it is
 the obvious candidate for a real integration in a portfolio without access
 to Dentrix/Eaglesoft credentials (both are closed partner programs).
 

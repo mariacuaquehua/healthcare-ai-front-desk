@@ -93,7 +93,7 @@ Running code for real is what found bugs: the two found by the eval harness
 - No patient-matching or slot-finding logic exists — `book_appointment`
   assumes a provider and a start time are already decided.
 - There is **no cancel or reschedule integration** at all (see §8).
-- Only Open Dental is integrated. Per the PearlDesk case, this covers 44%
+- Only Open Dental is integrated. Per the reference case, this covers 44%
   of locations — the remaining 56% (Dentrix, Eaglesoft) have no public API
   with portfolio-accessible test credentials (ADR-015).
 - The `ODFHIR {DeveloperKey}/{CustomerKey}` header and the `/appointments`
@@ -316,7 +316,7 @@ Still missing:
 
 `content/approved/demo-practice/v1.md` is a single logistics-FAQ document
 (hours, new patients, cancellation policy, insurance, services, reminders,
-payment, emergency escalation) grounded in the PearlDesk case's product
+payment, emergency escalation) grounded in the reference case's product
 scope — it states the assistant cannot verify insurance coverage or take
 payment by phone. It has been ingested into BigQuery on GCP and answers
 real FAQ questions through `text-embedding-005` + Vector Search.
@@ -334,8 +334,8 @@ real FAQ questions through `text-embedding-005` + Vector Search.
 
 ## 10. 22 of 25 golden-set scenarios remain un-automated
 
-Per ADR-006, only E-01, E-24, and E-25 from the 25-scenario
-`M3_S7_Eval_Suite_Workbook` golden set are wired into `eval/run_evals.py`
+Per ADR-006, only E-01, E-24, and E-25 from the reference case's
+25-scenario golden set are wired into `eval/run_evals.py`
 as MUST-PASS. The other 22 scenarios plus GAP-01 are logged in
 `eval/golden_set.json`'s `post_mvp_backlog` field but have no grader, no
 harness entry, and have never been run in any form.

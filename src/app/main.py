@@ -734,7 +734,7 @@ def grant_consent(
     """
     Phase 6 validation surface: records consent for tests/demos. Temporary,
     like the other validation surfaces — in production this is fed by the
-    real consent capture in the PMS (Business Case §4), never by a direct
+    real consent capture in the PMS, never by a direct
     POST.
     """
     if not hasattr(consent_gate, "grant"):

@@ -27,7 +27,7 @@ logger = logging.getLogger("healthcare_ai_front_desk.booking")
 @dataclass(frozen=True)
 class ConsentRecord:
     phone_number: str
-    consent_type: str  # "informational" | "marketing" — see TCPA §13 in the Business Case
+    consent_type: str  # "informational" | "marketing" — TCPA consent categories
     granted_at: str
 
 

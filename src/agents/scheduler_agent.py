@@ -8,8 +8,8 @@ lives inside the LLM's tool loop. Redactor -> GuardModel run BEFORE the
 orchestrating agent is invoked, deterministically and outside its decision
 scope. If the Scheduler's LLM could "decide" to skip the Guard, the Guard
 would stop being the last line of defense the blueprint describes
-(Reception / Scheduler / Guard, Phase 0 of the PearlDesk case). This mirrors
-the case's 3-agent architecture: there is no real-time voice Reception agent
+(Reception / Scheduler / Guard, as in the reference case). This mirrors
+the reference case's 3-agent architecture: there is no real-time voice Reception agent
 here (out of scope for this portfolio, see the PRD's "Out of Scope"), but the
 Guard-before-agent order is preserved all the same — and the Post-Guard runs
 AFTER the agent composes a response, with the same logic: no branch

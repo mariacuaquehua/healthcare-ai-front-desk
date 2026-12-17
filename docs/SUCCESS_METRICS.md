@@ -1,6 +1,6 @@
-# Success Metrics — PearlDesk baseline vs. this build
+# Success Metrics — production baseline vs. this build
 
-The PRD's "Success Metrics" table is PearlDesk's production baseline, "the
+The PRD's "Success Metrics" table is the original product's production baseline, "the
 numbers this architecture's own evals and telemetry will be measured
 against". This file says, for each one, how it is measured here, what the
 measurement can and cannot claim, and how to get the number.
@@ -27,7 +27,7 @@ count toward latency.
 
 ## Metric by metric
 
-| Metric | PearlDesk baseline | Measured here | How | Status |
+| Metric | Production baseline | Measured here | How | Status |
 | --- | --- | --- | --- | --- |
 | Answer rate | 99.3% within 4 rings / 20 s | **Not measurable** | Needs a phone line; telephony is out of scope | Post-MVP (telephony roadmap) |
 | Containment | 71% | **Proxy** | Share of calls with no emergency or budget handoff, no FAQ turn without an approved answer, and no booking attempt left uncompleted | Script; overstates (see below) |

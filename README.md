@@ -1,16 +1,17 @@
 # Enterprise Healthcare AI Front Desk Orchestrator
 
-A GCP-native, multi-agent re-architecture of **PearlDesk** — the fictional
-dental-practice AI front desk from an AI Product Manager bootcamp case
-study — built as a portfolio project for Forward Deployed Engineer (FDE)
-and AI Solutions Architect interviews.
+A GCP-native, multi-agent re-architecture of a fictional dental-practice
+AI front desk (a voice and SMS assistant that answers practice phones,
+books appointments and escalates what a machine should not handle) —
+built as a portfolio project for Forward Deployed Engineer (FDE) and AI
+Solutions Architect interviews.
 
-The original PearlDesk case describes a production incident history
+The fictional reference case describes a production incident history
 (INC-104, INC-117, INC-123, INC-131, INC-138 — see
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)) for a system built on an
 unspecified stack. This repository is one concrete, opinionated answer to
 "how would you actually build this, safely, on GCP" — not a claim that
-PearlDesk itself runs this code.
+any real product runs this code.
 
 **This is a design and engineering exercise, not a product.** The stack has
 been deployed to the author's private GCP project and verified end to end
@@ -174,7 +175,7 @@ pytest -q                    # 248 tests
 python -m eval.run_evals     # Launch Gate: GO/NO-GO on the 3 must-pass scenarios
 ```
 
-Success metrics against the PearlDesk baseline (containment, booking
+Success metrics against the reference case's production baseline (containment, booking
 completion, latency, cost per call — and which ones cannot be measured
 without telephony): [`docs/SUCCESS_METRICS.md`](docs/SUCCESS_METRICS.md).
 
