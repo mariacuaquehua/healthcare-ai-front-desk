@@ -175,6 +175,17 @@ variable "practice_timezone" {
   default     = "America/Los_Angeles"
 }
 
+variable "booking_tools_transport" {
+  description = "How the booking dialog reaches its scheduling tools (ADR-040): \"mcp\" = the FastMCP tools over the MCP protocol on loopback, \"local\" = in-process (same policy, no protocol)."
+  type        = string
+  default     = "mcp"
+
+  validation {
+    condition     = contains(["mcp", "local"], var.booking_tools_transport)
+    error_message = "booking_tools_transport must be \"mcp\" or \"local\"."
+  }
+}
+
 variable "enable_cd" {
   description = "Create the Workload Identity Federation pool, provider and deployer service account that GitHub Actions uses to build and deploy the image (wif.tf, ADR-039). Off by default."
   type        = bool

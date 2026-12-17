@@ -53,6 +53,32 @@ jobs:
       REGION: ${{ vars.GCP_REGION }}
       IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/healthcare-ai/app
     steps:
+      # Fail fast, naming the culprit, instead of after a 5-minute build.
+      # Variables are not secret, so their values can be shown.
+      - name: Check the environment's variables and secrets
+        env:
+          CLOUD_RUN_SERVICE: ${{ vars.CLOUD_RUN_SERVICE }}
+          INGEST_JOB: ${{ vars.INGEST_JOB }}
+          HAS_PROJECT: ${{ secrets.GCP_PROJECT_ID != '' }}
+          HAS_PROVIDER: ${{ secrets.WIF_PROVIDER != '' }}
+          HAS_DEPLOYER: ${{ secrets.DEPLOY_SERVICE_ACCOUNT != '' }}
+        run: |
+          ok=true
+          for name in REGION CLOUD_RUN_SERVICE INGEST_JOB; do
+            value="${!name}"
+            if [[ ! "$value" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+              echo "::error::Variable ${name/REGION/GCP_REGION} is empty or not a valid name: '$value' (lowercase letters, digits and dashes only)."
+              ok=false
+            fi
+          done
+          for pair in "GCP_PROJECT_ID:$HAS_PROJECT" "WIF_PROVIDER:$HAS_PROVIDER" "DEPLOY_SERVICE_ACCOUNT:$HAS_DEPLOYER"; do
+            if [[ "${pair#*:}" != "true" ]]; then
+              echo "::error::Secret ${pair%%:*} is missing from the 'main' environment."
+              ok=false
+            fi
+          done
+          $ok
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SHA }}
@@ -72,10 +98,14 @@ jobs:
           docker push "$IMAGE:$SHA"
 
       - name: Deploy the Cloud Run service
-        run: gcloud run services update "${{ vars.CLOUD_RUN_SERVICE }}" --image="$IMAGE:$SHA" --region="$REGION" --quiet
+        env:
+          CLOUD_RUN_SERVICE: ${{ vars.CLOUD_RUN_SERVICE }}
+        run: gcloud run services update "$CLOUD_RUN_SERVICE" --image="$IMAGE:$SHA" --region="$REGION" --quiet
 
       - name: Deploy the ingest job (same image)
-        run: gcloud run jobs update "${{ vars.INGEST_JOB }}" --image="$IMAGE:$SHA" --region="$REGION" --quiet
+        env:
+          INGEST_JOB: ${{ vars.INGEST_JOB }}
+        run: gcloud run jobs update "$INGEST_JOB" --image="$IMAGE:$SHA" --region="$REGION" --quiet
 
       - name: Summary
         run: echo "Deployed commit \`$SHA\` to the Cloud Run service and the ingest job." >> "$GITHUB_STEP_SUMMARY"

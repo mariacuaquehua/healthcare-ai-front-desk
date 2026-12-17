@@ -20,6 +20,9 @@ Who decides what (product decision):
 - Cloud DLP extracts the name and date of birth (src/booking/identity.py).
 - This code decides everything with consequences: the order of the steps,
   which record matches, eligibility, and when to write.
+- The writes and lookups with consequences go through the scheduling tools
+  (ADR-040, src/booking/tools.py): on Cloud Run, the FastMCP tools over the
+  MCP protocol, which re-check the slot, the ledger and consent themselves.
 
 PHI rules:
 - The caller's name and date of birth are read from the RAW turn text by
@@ -53,8 +56,9 @@ from src.booking.identity import (  # noqa: F401 — parsers re-exported for tes
 )
 from src.booking.interpreter import WEEKDAYS, RuleSlotInterpreter, SlotInterpretation, SlotPreference
 from src.booking.patients import PatientDirectory
-from src.booking.policy import book_slot, sms_sentence, spoken_reason
+from src.booking.policy import sms_sentence, spoken_reason
 from src.booking.scheduling import BookingWriter
+from src.booking.tools import LocalSchedulingTools, SchedulingTools
 
 logger = logging.getLogger("healthcare_ai_front_desk.booking")
 
@@ -216,18 +220,24 @@ class BookingFlow:
         booking_writer: BookingWriter,
         consent_gate: ConsentGate,
         identity: IdentityExtractor | None = None,
+        tools: SchedulingTools | None = None,
         bookable_reasons: set[str] | None = None,
         cancellation_policy: str = "If you need to cancel or change it, please call us at least 24 hours before.",
         today: Callable[[], date] = date.today,
     ) -> None:
         self._patients = patients
-        self._slots = slots
-        self._booking_writer = booking_writer
-        self._consent_gate = consent_gate
+        # ADR-040: open times, the booking and the SMS go through the
+        # scheduling tools — the MCP tools on Cloud Run, in-process otherwise.
+        self._tools = tools or LocalSchedulingTools(slots, booking_writer, consent_gate)
         self._identity = identity or RuleIdentityExtractor()
         self._bookable = bookable_reasons
         self._cancellation_policy = cancellation_policy
         self._today = today
+
+    @property
+    def tools_transport(self) -> str:
+        """"mcp" or "local" (turn_telemetry.booking_tools, ADR-040)."""
+        return self._tools.transport
 
     def start(self, reason: str) -> tuple[BookingDialog, DialogReply]:
         dialog = BookingDialog(reason=reason)
@@ -345,13 +355,13 @@ class BookingFlow:
             not_before = max((s.start.date() for s in dialog.offered), default=None)
             if not_before is not None and preference.later:
                 not_before += timedelta(days=1)
-            slots = self._slots.find_open_slots(
+            slots = self._tools.find_open_slots(
                 practice_id, dialog.reason, SLOTS_PER_OFFER, dialog.excluded, preference=preference, not_before=not_before
             )
             if not slots:
                 prefix += "I don't have openings that match that, but here are the closest. "
         if not slots:
-            slots = self._slots.find_open_slots(practice_id, dialog.reason, SLOTS_PER_OFFER, dialog.excluded)
+            slots = self._tools.find_open_slots(practice_id, dialog.reason, SLOTS_PER_OFFER, dialog.excluded)
         if not slots:
             return DialogReply(text=prefix + _HANDOFF_NO_SLOTS, step="handoff_no_slots", done=True)
         dialog.offered = slots
@@ -394,13 +404,7 @@ class BookingFlow:
     def _book(
         self, dialog: BookingDialog, practice_id: str, slot: Slot, caller_phone_number: str | None
     ) -> DialogReply:
-        result = book_slot(
-            practice_id=practice_id,
-            patient_id=dialog.patient_id or "",
-            reason=dialog.reason,
-            slot=slot,
-            booking_writer=self._booking_writer,
-        )
+        result = self._tools.book(practice_id=practice_id, patient_id=dialog.patient_id or "", reason=dialog.reason, slot=slot)
         if result.status == "slot_taken":
             # Someone took the time during the call. Offer the next ones; a
             # conflict is not the caller's "no", so it does not use a round.
@@ -428,8 +432,14 @@ class BookingFlow:
                 done=True,
                 confirmation_id=confirmation.confirmation_id,
             )
+        # Consent is checked inside the SMS tool (INC-138); no phone, no SMS.
         sms_sent = bool(
-            caller_phone_number and self._consent_gate.has_consent(caller_phone_number, consent_type="informational")
+            caller_phone_number
+            and self._tools.send_confirmation_sms(
+                practice_id=practice_id,
+                caller_phone_number=caller_phone_number,
+                confirmation_id=confirmation.confirmation_id,
+            )
         )
         return DialogReply(
             text=(

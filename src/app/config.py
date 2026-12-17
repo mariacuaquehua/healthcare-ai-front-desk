@@ -7,6 +7,7 @@ identical — no credentials or hardcoded values here.
 """
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -96,6 +97,13 @@ class Settings(BaseSettings):
     # zone, from tomorrow up to booking_horizon_days ahead (src/booking/availability.py).
     practice_timezone: str = "America/Los_Angeles"
     booking_horizon_days: int = 14
+
+    # ADR-040: how the booking dialog reaches its scheduling tools. "mcp" =
+    # over the MCP protocol to this same app's /mcp/ (loopback; Cloud Run sets
+    # it through Terraform); "local" = in-process (tests, evals, local runs).
+    booking_tools_transport: Literal["local", "mcp"] = "local"
+    mcp_server_url: str = "http://127.0.0.1:8080/mcp/"
+    mcp_tool_timeout_seconds: float = 10.0
 
     # ADR-035: the weekly ingest job (src/rag/ingest_job.py) stops after this
     # many new versions in one run — a cap on embeddings spend if a bulk copy

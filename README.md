@@ -73,9 +73,11 @@ caller (voice/SMS)
                                          response to caller
 ```
 
-The booking tools are also served over MCP at `/mcp/` (FastMCP:
+The booking tools are served over MCP at `/mcp/` (FastMCP:
 `find_open_slots`, `book_appointment`, `send_appointment_confirmation_sms`,
-`escalate_to_human`) for other agents to call.
+`escalate_to_human`). On Cloud Run the booking dialog itself is their
+client: it finds times, books and sends the SMS through them over the MCP
+protocol (ADR-040); other agents get the same tools and the same checks.
 
 Full component-by-component detail, the incident-to-decision mapping, and
 the complete ADR log live in the "Architecture Blueprint" living doc (see
@@ -96,7 +98,7 @@ infra/            Terraform (Cloud Run, ingest job, BigQuery, IAM, DLP, Secret M
 eval/             Golden-set eval harness (consumes eval/golden_set.json)
 scripts/          Content ingestion, patient registration (prints a hash-only INSERT), success-metrics report from exported logs
 content/          Approved practice knowledge (local equivalent of the bucket's approved/)
-tests/            pytest suite (232 tests)
+tests/            pytest suite (237 tests)
 .github/          CI (pytest + Launch Gate + terraform fmt/validate) and CD (SHA-tagged image → Cloud Run, Workload Identity Federation)
 docs/             This project's own documentation (architecture, runbook, gaps, interview notes)
 ```
@@ -129,7 +131,7 @@ end-to-end on Fakes.
 ### Running tests and evals
 
 ```bash
-pytest -q                    # 232 tests
+pytest -q                    # 237 tests
 python -m eval.run_evals     # Launch Gate: GO/NO-GO on the 3 must-pass scenarios
 ```
 

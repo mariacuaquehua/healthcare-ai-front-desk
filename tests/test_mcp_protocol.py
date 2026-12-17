@@ -1,23 +1,33 @@
-"""ADR-033 / ADR-038: the FastMCP tools, exercised over the REAL MCP
-protocol (Streamable HTTP) against the app as it is served — uvicorn on a
-free port, the server mounted at /mcp/ — with the FastMCP client and with
-ADK's McpToolset. Booking requires an identified patient (x-patient-id) and
-a slot that find_open_slots returned."""
+"""ADR-033 / ADR-038 / ADR-040: the FastMCP tools, exercised over the REAL
+MCP protocol (Streamable HTTP) against the app as it is served — uvicorn on
+a free port, the server mounted at /mcp/ — with the FastMCP client, ADK's
+McpToolset and the booking dialog's own MCP client (McpSchedulingTools).
+Booking requires an identified patient (x-patient-id) and a slot that
+find_open_slots returned."""
 
 import asyncio
+import logging
 import socket
 import threading
 import time
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
 import uvicorn
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 
 from src.app.main import app
+from src.booking.availability import Slot, get_slot_finder
 from src.booking.consent import get_consent_gate
 from src.app.config import get_settings
+from src.booking.patients import demo_directory
+from src.booking.scheduling import get_booking_writer
+from src.booking.tools import LocalSchedulingTools, McpSchedulingTools, get_scheduling_tools
 from src.mcp_server.server import CALLER_PHONE_HEADER, PATIENT_HEADER, PRACTICE_HEADER
+from tests.booking_helpers import DEMO_PRACTICE
 
 
 def _free_port() -> int:
@@ -111,6 +121,91 @@ def test_sms_tool_enforces_consent_inside_the_tool(mcp_url):
 
 def test_escalation_tool(mcp_url):
     assert _call(mcp_url, "escalate_to_human", {"reason": "booking unavailable"}, _CALLER)["escalated"] is True
+
+
+def test_find_open_slots_applies_the_dialog_filters_over_mcp(mcp_url):
+    every = _call(mcp_url, "find_open_slots", {"appointment_reason": "checkup"}, _CALLER)["slots"]
+    first = every[0]["slot_id"]
+    args = {"appointment_reason": "checkup", "limit": 2, "exclude_slot_ids": [first], "weekday": "thursday",
+            "part_of_day": "afternoon"}
+    result = _call(mcp_url, "find_open_slots", args, _CALLER)
+    assert result["status"] == "ok" and 1 <= len(result["slots"]) <= 2
+    for slot in result["slots"]:
+        start = datetime.fromisoformat(slot["start"])
+        assert slot["slot_id"] != first and start.weekday() == 3 and start.hour >= 12
+    bad = _call(mcp_url, "find_open_slots", {"appointment_reason": "checkup", "not_before": "soon"}, _CALLER)
+    assert bad == {"status": "invalid_not_before", "slots": []}
+
+
+# --- ADR-040: the booking dialog is an MCP client ------------------------------------
+
+
+def _local_tools() -> LocalSchedulingTools:
+    settings = get_settings()
+    return LocalSchedulingTools(get_slot_finder(settings), get_booking_writer(settings), get_consent_gate(settings))
+
+
+def test_the_dialog_books_through_the_mcp_tools_end_to_end(mcp_url, monkeypatch):
+    """/agents/turn on the running app, with BOOKING_TOOLS_TRANSPORT=mcp: the
+    dialog finds times, books and texts by calling the MCP tools over
+    loopback HTTP on the same server — and never falls back."""
+    calls: list[str] = []
+    original = McpSchedulingTools._call
+
+    def spy(self, tool, arguments, headers):
+        calls.append(tool)
+        return original(self, tool, arguments, headers)
+
+    def no_fallback(self, operation, error):
+        raise AssertionError(f"fell back to local tools on {operation}: {error!r}")
+
+    monkeypatch.setattr(McpSchedulingTools, "_call", spy)
+    monkeypatch.setattr(McpSchedulingTools, "_fallback", no_fallback)
+    settings = get_settings().model_copy(update={"booking_tools_transport": "mcp", "mcp_server_url": mcp_url})
+    app.dependency_overrides[get_settings] = lambda: settings
+    phone = "+15557770123"
+    get_consent_gate(get_settings()).grant(phone, "informational", "2026-12-14T00:00:00Z")
+    demo_directory().add(DEMO_PRACTICE, "Rowan", "Testcase", date(1985, 6, 2), status="active", patient_id="pat-mcp-dialog")
+    base = mcp_url.removesuffix("/mcp/")
+    try:
+        responses = []
+        for text in ("I'd like to book a filling", "Rowan Testcase", "June 2, 1985", "the first one"):
+            payload = {"practice_id": DEMO_PRACTICE, "caller_text": text, "call_id": "mcp-dialog-1",
+                       "caller_phone_number": phone}
+            response = httpx.post(f"{base}/agents/turn", json=payload, timeout=30)
+            assert response.status_code == 200, response.text
+            responses.append(response.json())
+    finally:
+        app.dependency_overrides.pop(get_settings, None)
+
+    assert [r["booking_step"] for r in responses] == ["ask_name", "ask_dob", "offer", "booked"]
+    assert responses[-1]["booking_confirmation_id"] and responses[-1]["sms_sent"] is True
+    assert calls == ["find_open_slots", "book_appointment", "send_appointment_confirmation_sms"]
+
+
+def test_a_slot_that_is_no_longer_open_comes_back_as_taken(mcp_url):
+    tools = McpSchedulingTools(mcp_url, _local_tools())
+    tz = ZoneInfo("America/Los_Angeles")
+    invented = Slot(start=datetime(2026, 12, 25, 3, tzinfo=tz), provider="dentist")
+    result = tools.book(practice_id="mcp-practice", patient_id="pat-mcp-2", reason="checkup", slot=invented)
+    assert result.status == "slot_taken" and result.confirmation is None
+
+
+def test_an_unreachable_mcp_server_falls_back_to_local_tools_and_is_recorded(caplog):
+    tools = McpSchedulingTools("http://127.0.0.1:9/mcp/", _local_tools(), timeout_seconds=2)
+    with caplog.at_level(logging.WARNING):
+        slots = tools.find_open_slots("mcp-practice", "consultation", 2, set())
+    assert len(slots) == 2
+    fallbacks = [r for r in caplog.records if getattr(r, "fields", {}).get("event") == "model_fallback"]
+    assert fallbacks and fallbacks[0].fields["component"] == "scheduling_tools"
+    assert fallbacks[0].fields["from_model"] == "mcp" and fallbacks[0].fields["to_model"] == "local"
+
+
+def test_the_transport_is_local_unless_configured():
+    settings = get_settings()
+    assert get_scheduling_tools(settings, _local_tools()).transport == "local"
+    mcp = settings.model_copy(update={"booking_tools_transport": "mcp"})
+    assert get_scheduling_tools(mcp, _local_tools()).transport == "mcp"
 
 
 def test_adk_mcp_toolset_discovers_the_tools(mcp_url):

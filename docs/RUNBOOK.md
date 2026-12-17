@@ -80,7 +80,7 @@ python3 -m scripts.ingest_demo_content --via-api $BASE_URL
 pytest -q
 ```
 
-Expected: all tests pass (232 at the time of writing).
+Expected: all tests pass (237 at the time of writing).
 
 ```bash
 python -m eval.run_evals
@@ -260,6 +260,21 @@ Expected, turn by turn (`booking_step`):
 On GCP `intent_decided_by` is the pinned model (`rules` means the intent
 agent fell back). No response, and no log line, contains the name or the
 birth date; `redacted_text` shows DLP placeholders on turns 2 and 3.
+
+**The dialog used the MCP tools (ADR-040):** turns 3 and 4 log
+`booking_tools: "mcp"` and no `model_fallback` with component
+`scheduling_tools`; turn 4 also logs `sms_dispatched` (written only by the
+MCP SMS tool):
+
+```bash
+gcloud logging read 'jsonPayload.event="turn_telemetry" AND jsonPayload.booking_path="dialog"' --freshness=1h --limit=4 --format="value(jsonPayload.booking_step,jsonPayload.booking_tools,jsonPayload.model_fallbacks)"
+```
+
+```bash
+gcloud logging read 'jsonPayload.event="model_fallback" AND jsonPayload.component="scheduling_tools"' --freshness=1h --limit=5 --format="value(timestamp,jsonPayload.error_type)"
+```
+
+The second command should print nothing.
 
 Variations worth one call each:
 

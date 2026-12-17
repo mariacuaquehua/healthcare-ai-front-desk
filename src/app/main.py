@@ -63,8 +63,8 @@ logger = logging.getLogger("healthcare_ai_front_desk")
 
 settings = get_settings()
 
-# ADR-033: the FastMCP tool server is served by this same app at /mcp, so the
-# ADK booking agent calls its tools over the real MCP protocol (loopback
+# ADR-033/040: the FastMCP tool server is served by this same app at /mcp, so
+# the booking dialog calls its tools over the real MCP protocol (loopback
 # HTTP) without a second service. Its lifespan runs the MCP session manager.
 _mcp_app = build_mcp_asgi_app()
 
@@ -163,13 +163,17 @@ def _orchestrator_dependency(
     from src.booking.availability import get_slot_finder
     from src.booking.identity import get_identity_extractor
     from src.booking.patients import get_patient_directory
+    from src.booking.tools import LocalSchedulingTools, get_scheduling_tools
 
+    slots = get_slot_finder(current_settings)
     return get_orchestrator(
         current_settings, redactor, guard, embedder, writer, booking_writer, consent_gate, post_guard,
         patients=get_patient_directory(current_settings),
-        slots=get_slot_finder(current_settings),
+        slots=slots,
         intent_router=get_intent_router(current_settings),
         identity=get_identity_extractor(current_settings),
+        # ADR-040: on Cloud Run the dialog reaches these through /mcp/ below.
+        tools=get_scheduling_tools(current_settings, LocalSchedulingTools(slots, booking_writer, consent_gate)),
     )
 
 
@@ -642,6 +646,8 @@ def turn(
                 "booking_path": result.booking_path,
                 # ADR-038: dialog step label (e.g. handoff_not_found), never caller data.
                 "booking_step": result.booking_step,
+                # ADR-040: "mcp" when the dialog used the MCP tools.
+                "booking_tools": result.booking_tools,
                 "intent": result.intent,
                 "intent_decided_by": result.intent_decided_by,
                 # ADR-036: the call this turn belongs to, and its running totals.

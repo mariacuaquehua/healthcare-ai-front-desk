@@ -149,6 +149,13 @@ resource "google_cloud_run_v2_service" "app" {
         value = var.practice_timezone
       }
 
+      # ADR-040: the booking dialog calls the FastMCP tools over MCP
+      # (loopback to this container's /mcp/). "local" = in-process.
+      env {
+        name  = "BOOKING_TOOLS_TRANSPORT"
+        value = var.booking_tools_transport
+      }
+
       ports {
         container_port = 8080
       }

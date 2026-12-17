@@ -4,10 +4,11 @@ Context Protocol (ADR-033, updated by ADR-038).
 
 Served by the same FastAPI app, mounted at /mcp (Streamable HTTP, stateless)
 — see src/app/main.py — behind the same private Cloud Run IAM as every
-other endpoint (ADR-023). Until ADR-038 the ADK booking agent was its
-client; /agents/turn now books through the deterministic dialog
-(src/booking/dialog.py) and the tools stay available to other MCP clients
-(a future telephony or staff tool), applying the SAME policy.
+other endpoint (ADR-023). Its client on every call (ADR-040) is the booking
+dialog (src/booking/dialog.py): on Cloud Run it finds open times, books and
+sends the confirmation SMS through these tools over loopback HTTP
+(src/booking/tools.py, McpSchedulingTools). Other MCP clients (a future
+telephony or staff tool, an agent) get the SAME policy.
 
 Design rules for tools a model can call:
 
@@ -30,6 +31,8 @@ from __future__ import annotations
 
 import logging
 import uuid
+from datetime import date
+from typing import Literal
 
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_http_headers
@@ -37,6 +40,8 @@ from fastmcp.server.dependencies import get_http_headers
 from src.app.config import get_settings
 from src.booking.availability import get_slot_finder
 from src.booking.consent import get_consent_gate
+from src.booking.interpreter import SlotPreference
+from src.booking.tools import WEEKDAY_NAMES
 from src.booking.policy import SMS_DELIVERY, AppointmentReason, book_slot, confirmation_sms_text, normalize_reason
 from src.booking.scheduling import get_booking_writer
 
@@ -61,20 +66,58 @@ def _patient_id() -> str:
     return get_http_headers().get(PATIENT_HEADER, "")
 
 
+Weekday = Literal["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+MAX_SLOTS = 4
+
+
 @mcp.tool
-def find_open_slots(appointment_reason: AppointmentReason) -> dict:
-    """Lists up to 4 open appointment times for this reason, soonest first.
-    Offer them to the caller and pass the chosen slot_id to
-    book_appointment; never invent a time that is not listed here."""
+def find_open_slots(
+    appointment_reason: AppointmentReason,
+    limit: int = MAX_SLOTS,
+    exclude_slot_ids: list[str] | None = None,
+    weekday: Weekday | None = None,
+    part_of_day: Literal["morning", "afternoon"] | None = None,
+    not_before: str | None = None,
+) -> dict:
+    """Lists up to `limit` (max 4) open appointment times for this reason,
+    soonest first. Optional filters: skip `exclude_slot_ids` (times the
+    caller turned down), only a `weekday`, only a `part_of_day`, or only on
+    or after `not_before` (YYYY-MM-DD). Offer them to the caller and pass
+    the chosen slot_id to book_appointment; never invent a time that is not
+    listed here."""
     practice_id, _caller_phone = _call_context()
     if not practice_id:
         return {"status": "missing_call_context", "slots": []}
     reason = normalize_reason(appointment_reason)
-    slots = get_slot_finder(get_settings()).find_open_slots(practice_id, reason, limit=4, exclude=set())
+    preference = None
+    if weekday is not None or part_of_day is not None or not_before is not None:
+        preference = SlotPreference(
+            weekday=WEEKDAY_NAMES.index(weekday) if weekday else None,
+            part_of_day=part_of_day,
+            later=not_before is not None,
+        )
+    try:
+        earliest = date.fromisoformat(not_before) if not_before else None
+    except ValueError:
+        return {"status": "invalid_not_before", "slots": []}
+    slots = get_slot_finder(get_settings()).find_open_slots(
+        practice_id,
+        reason,
+        max(1, min(limit, MAX_SLOTS)),
+        set(exclude_slot_ids or []),
+        preference=preference,
+        not_before=earliest,
+    )
     return {
         "status": "ok",
         "slots": [
-            {"slot_id": slot.slot_id, "start": slot.start.isoformat(), "provider": slot.provider, "spoken": slot.spoken()}
+            {
+                "slot_id": slot.slot_id,
+                "start": slot.start.isoformat(),
+                "provider": slot.provider,
+                "duration_minutes": slot.duration_minutes,
+                "spoken": slot.spoken(),
+            }
             for slot in slots
         ],
     }

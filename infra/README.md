@@ -159,8 +159,11 @@ It deploys the image only; this Terraform stays manual.
    - **Secrets:** `GCP_PROJECT_ID` (your project id), `WIF_PROVIDER` (the
      first output), `DEPLOY_SERVICE_ACCOUNT` (the second).
    - **Variables:** `GCP_REGION` (e.g. `us-central1`), `CLOUD_RUN_SERVICE`
-     (`terraform output -raw cloud_run_service_name`), `INGEST_JOB`
-     (`terraform output -raw ingest_job_name`).
+     and `INGEST_JOB` — paste the TEXT these two commands print (e.g.
+     `healthcare-ai-front-desk-dev`), not the commands, and no quotes:
+     `terraform -chdir=infra output -raw cloud_run_service_name` and
+     `terraform -chdir=infra output -raw ingest_job_name`. The workflow's
+     first step rejects an empty or malformed value and names it.
 
    The project id is a secret so GitHub masks it in the logs, which are
    public in a public repository.

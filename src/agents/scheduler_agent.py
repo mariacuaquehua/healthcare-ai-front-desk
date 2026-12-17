@@ -62,6 +62,7 @@ from src.booking.policy import (  # noqa: F401 — re-exported: tests and caller
     patient_booking_key,
 )
 from src.booking.scheduling import BookingWriter
+from src.booking.tools import SchedulingTools
 from src.guards.guard_model import GuardModel
 from src.guards.post_guard import PostGuard
 from src.guards.redaction import Redactor
@@ -106,6 +107,9 @@ class TurnResult:
     # made it (a pinned model, or "rules"). None on emergency/budget turns.
     intent: str | None = None
     intent_decided_by: str | None = None
+    # ADR-040: how this dialog turn reached its scheduling tools ("mcp" on
+    # Cloud Run, "local" otherwise). None outside the dialog.
+    booking_tools: str | None = None
 
 
 class CallState(Protocol):
@@ -145,16 +149,19 @@ def build_booking_flow(
     patients: PatientDirectory | None = None,
     slots: SlotFinder | None = None,
     identity: IdentityExtractor | None = None,
+    tools: SchedulingTools | None = None,
 ) -> BookingFlow:
     """Defaults for direct construction (tests, evals): the in-memory demo
-    patients, a demo calendar that sees this writer's booked slots, and the
-    rule-based identity extractor (no DLP)."""
+    patients, a demo calendar that sees this writer's booked slots, the
+    rule-based identity extractor (no DLP) and in-process scheduling tools
+    (no MCP server)."""
     return BookingFlow(
         patients=patients if patients is not None else demo_directory(),
         slots=slots if slots is not None else DemoCalendar(is_taken=taken_checker(booking_writer)),
         booking_writer=booking_writer,
         consent_gate=consent_gate,
         identity=identity,
+        tools=tools,
     )
 
 
@@ -223,6 +230,7 @@ def _booking_branch(
         booking_outcome=reply.outcome,
         booking_path="dialog",
         booking_step=reply.step,
+        booking_tools=flow.tools_transport,
     )
 
 
@@ -246,6 +254,7 @@ def _finalize(
     booking_path: str | None = None,
     booking_step: str | None = None,
     intent: TurnIntent | None = None,
+    booking_tools: str | None = None,
 ) -> TurnResult:
     """Single exit point of handle_turn in both orchestrators — NO branch
     builds a TurnResult directly; all of them go through here, so it is
@@ -267,6 +276,7 @@ def _finalize(
         booking_step=booking_step,
         intent=intent.intent if intent else None,
         intent_decided_by=intent.decided_by if intent else None,
+        booking_tools=booking_tools,
     )
 
 
@@ -295,6 +305,7 @@ class _Orchestrator:
         slots: SlotFinder | None,
         intent_router: IntentRouter | None,
         identity: IdentityExtractor | None,
+        tools: SchedulingTools | None = None,
     ) -> None:
         self._redactor = redactor
         self._guard = guard
@@ -303,7 +314,7 @@ class _Orchestrator:
         self._post_guard = post_guard
         self._top_k = top_k
         self._intent_router = intent_router or RuleIntentRouter()
-        self._booking_flow = build_booking_flow(booking_writer, consent_gate, patients, slots, identity)
+        self._booking_flow = build_booking_flow(booking_writer, consent_gate, patients, slots, identity, tools)
 
     def _answer_faq(self, practice_id: str, redacted: str) -> tuple[str, list[str]]:
         raise NotImplementedError
@@ -393,11 +404,12 @@ class FakeSchedulerOrchestrator(_Orchestrator):
         slots: SlotFinder | None = None,
         intent_router: IntentRouter | None = None,
         identity: IdentityExtractor | None = None,
+        tools: SchedulingTools | None = None,
     ) -> None:
         self._setup(
             redactor=redactor, guard=guard, embedder=embedder, writer=writer, booking_writer=booking_writer,
             consent_gate=consent_gate, post_guard=post_guard, top_k=top_k, patients=patients, slots=slots,
-            intent_router=intent_router, identity=identity,
+            intent_router=intent_router, identity=identity, tools=tools,
         )
 
     def _answer_faq(self, practice_id: str, redacted: str) -> tuple[str, list[str]]:
@@ -416,9 +428,10 @@ class ADKSchedulerOrchestrator(_Orchestrator):
     (explicit instruction below).
 
     Until ADR-038 a Gemini booking agent called the FastMCP tools over MCP
-    (ADR-033). Now the intent agent decides the action on every turn and the
-    booking dialog's code decides identity, record and time; the MCP tools
-    are still served for other MCP clients."""
+    (ADR-033). Now the intent agent decides the action on every turn, the
+    booking dialog's code decides identity, record and time, and the dialog
+    calls the FastMCP tools over MCP to find times, book and text (ADR-040,
+    `tools`)."""
 
     # Same value in Runner(app_name=...) and create_session_sync(app_name=...):
     # if they differ, ADK cannot find the session.
@@ -447,6 +460,7 @@ class ADKSchedulerOrchestrator(_Orchestrator):
         slots: SlotFinder | None = None,  # ADR-038
         intent_router: IntentRouter | None = None,  # ADR-038: Gemini decides the action
         identity: IdentityExtractor | None = None,  # ADR-038: Cloud DLP extracts name + DOB
+        tools: SchedulingTools | None = None,  # ADR-040: the MCP tools on Cloud Run
     ) -> None:
         # Deferred import: google-adk is not loaded if this class is unused
         # (see get_orchestrator() below). API verified against ADK Python 2.x:
@@ -459,7 +473,7 @@ class ADKSchedulerOrchestrator(_Orchestrator):
         self._setup(
             redactor=redactor, guard=guard, embedder=embedder, writer=writer, booking_writer=booking_writer,
             consent_gate=consent_gate, post_guard=post_guard, top_k=top_k, patients=patients, slots=slots,
-            intent_router=intent_router, identity=identity,
+            intent_router=intent_router, identity=identity, tools=tools,
         )
 
         # INC-123: one agent + runner per pinned model, tried in order. The
@@ -547,13 +561,15 @@ def get_orchestrator(
     slots: SlotFinder | None = None,
     intent_router: IntentRouter | None = None,
     identity: IdentityExtractor | None = None,
+    tools: SchedulingTools | None = None,
 ) -> SchedulerOrchestrator:
     """Factory: real only if a project_id is configured, same
     is_configured_for_gcp pattern used in get_redactor/get_guard/get_embedder/get_writer.
     `patients` and `slots` come from get_patient_directory / get_slot_finder
     (BigQuery registry on GCP, demo calendar until a real PMS schedule);
     `intent_router` from get_intent_router (Gemini on GCP); `identity` from
-    get_identity_extractor (Cloud DLP on GCP)."""
+    get_identity_extractor (Cloud DLP on GCP); `tools` from
+    get_scheduling_tools (the MCP tools when BOOKING_TOOLS_TRANSPORT=mcp)."""
     if settings.is_configured_for_gcp:
         return ADKSchedulerOrchestrator(
             redactor,
@@ -569,8 +585,9 @@ def get_orchestrator(
             slots=slots,
             intent_router=intent_router,
             identity=identity,
+            tools=tools,
         )
     return FakeSchedulerOrchestrator(
         redactor, guard, embedder, writer, booking_writer, consent_gate, post_guard,
-        patients=patients, slots=slots, intent_router=intent_router, identity=identity,
+        patients=patients, slots=slots, intent_router=intent_router, identity=identity, tools=tools,
     )

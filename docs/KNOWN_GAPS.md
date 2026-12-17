@@ -13,7 +13,7 @@ with **no network access** and **no `terraform` binary**, so most of `src/`
 and all of `infra/` could only be syntax-checked. That is no longer the
 case:
 
-- **Tests and evals:** the full `pytest` suite (232 tests) and
+- **Tests and evals:** the full `pytest` suite (237 tests) and
   `python -m eval.run_evals` (Launch Gate: GO) pass against the real
   installed dependencies.
 - **Infrastructure:** `infra/` passes `terraform validate` and was applied
@@ -32,12 +32,15 @@ Still **never executed** against a live service:
   in GCP the booking path uses `FakeBookingWriter`.
 - The fallbacks of the ADR-038 intent agent and DLP identity extraction,
   and the concurrent final answers in the dialog (§15). The main paths
-  were verified on GCP. The new MCP tool signatures (§12) have not run on
-  GCP; the MCP server is tested over real Streamable HTTP in CI.
+  were verified on GCP. The dialog's MCP tool calls (ADR-040, §12) have
+  not run on GCP yet; they are tested over real Streamable HTTP in CI.
 - `vector_index_ddl()` (BigQuery `CREATE VECTOR INDEX`) — it only pays off
   with real document volume.
-- `infra/monitoring.tf` (INC-131 log-based metrics + alerts) and the
-  `usage_metadata` token capture in the real Vertex AI / ADK paths — see §11.
+- Most alerts in `infra/monitoring.tf` FIRING on a real problem. All are
+  applied; the per-call budget alert fired and emailed (§11), and the
+  model-fallback and booking-milestone signals were seen in the logs
+  (§3), but the cost, latency, volume, booking-completion-drop and
+  stuck-ledger alerts have never been triggered.
 
 Running code for real is what found bugs: the two found by the eval harness
 (§4) and every deployment bug in §5.
@@ -265,9 +268,12 @@ to `main`: it builds the image tagged with the commit SHA, pushes it to
 Artifact Registry and deploys the Cloud Run service and the ingest job,
 authenticated with Workload Identity Federation (`infra/wif.tf`, no keys,
 only this repository on `main`). Terraform state is remote in GCS
-(ADR-037). **Not run yet:** the pool, provider and deployer exist only after
-`enable_cd = true` + `apply` and the GitHub secrets (infra/README.md, "CD
-from GitHub Actions").
+(ADR-037). **Verified on GitHub + GCP (2026-12-16):** after `enable_cd =
+true` + `apply` and the secrets and variables in the GitHub environment
+`main`, a push to `main` ran CI, then `deploy`, which authenticated through
+Workload Identity Federation, pushed the SHA-tagged image and rolled it out.
+The first run failed on a malformed `CLOUD_RUN_SERVICE` variable; the
+workflow now validates its variables and secrets before building.
 
 Still missing:
 
@@ -393,23 +399,36 @@ Closed in code and deployed on GCP:
     parallel-turns race above. A first attempt seemed to fail only
     because the cap had not been applied (still 60).
 
-## 12. MCP tools (ADR-033, partly superseded by ADR-038)
+## 12. MCP tools (ADR-033, ADR-038, ADR-040)
 
-The FastMCP server is still served at `/mcp/` by the same app, but since
-ADR-038 nothing in `/agents/turn` calls it: the booking agent that chose
-the tools was removed (with its `BOOKING_AGENT_ENABLED` kill switch), and
-bookings go through the identification dialog (§15). The tools remain for
-other MCP clients: `find_open_slots`, `book_appointment(appointment_reason,
-slot_id)`, `send_appointment_confirmation_sms`, `escalate_to_human`.
+The FastMCP server is served at `/mcp/` by the same app. ADR-038 removed
+the Gemini booking agent that called it, which left the tools unused by
+`/agents/turn`; ADR-040 made the booking dialog their client: on Cloud Run
+(`BOOKING_TOOLS_TRANSPORT=mcp`) it finds times, books and sends the SMS
+through `find_open_slots`, `book_appointment(appointment_reason, slot_id)`
+and `send_appointment_confirmation_sms` over loopback MCP. `escalate_to_human`
+is not called by the dialog (a handoff is the reply itself).
 
 - **Verified in CI:** the tools over the real MCP protocol (uvicorn +
   FastMCP client), ADK's `McpToolset` discovering them, idempotency and
   consent enforced inside the tools, the schema rejecting unknown reasons,
   `book_appointment` refusing a call without an identified patient
-  (`patient_not_identified`) or for a time that is not open (`slot_not_open`).
+  (`patient_not_identified`) or for a time that is not open
+  (`slot_not_open`), the dialog's filters on `find_open_slots`, a full
+  `/agents/turn` booking whose three tool calls go over MCP with no
+  fallback, and the fallback to in-process tools when the server is
+  unreachable (recorded as `model_fallback`, component `scheduling_tools`).
 - **Verified on GCP (2026-12-15), before ADR-038:** the Gemini booking
-  agent choosing and calling the tools. The new tool signatures have not run
-  on GCP.
+  agent choosing and calling the tools. **ADR-040 has not run on GCP yet**
+  (needs the `BOOKING_TOOLS_TRANSPORT` apply and the new image); check
+  `turn_telemetry.booking_tools = "mcp"` (RUNBOOK §4.4).
+- **In-process fallback:** if the MCP call fails, the booking still
+  completes through the same policy code, so a broken MCP layer shows up
+  only as `model_fallback` events and the fallback alert, not as failed
+  calls.
+- **Loopback runs on the same instance:** a slow tool (a BigQuery DML on
+  `book_appointment`) holds one more request on the instance while the turn
+  waits; Cloud Run concurrency covers it at portfolio volume.
 - **The tools trust the identity headers** (`x-practice-id`,
   `x-caller-phone`, `x-patient-id`). Anyone who can invoke the private
   Cloud Run service could call `/mcp/` as any patient — the same exposure
