@@ -13,7 +13,7 @@ with **no network access** and **no `terraform` binary**, so most of `src/`
 and all of `infra/` could only be syntax-checked. That is no longer the
 case:
 
-- **Tests and evals:** the full `pytest` suite (244 tests) and
+- **Tests and evals:** the full `pytest` suite (248 tests) and
   `python -m eval.run_evals` (Launch Gate: GO) pass against the real
   installed dependencies.
 - **Infrastructure:** `infra/` passes `terraform validate` and was applied

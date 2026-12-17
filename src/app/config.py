@@ -108,6 +108,10 @@ class Settings(BaseSettings):
     # thinking_config.thinking_level ("minimal", "low", ...); empty = the
     # model's default. A model that rejects it is retried without it.
     gemini_thinking_level: str = "minimal"
+
+    # Local demo (README "Try it on your machine"): at startup, load
+    # content/approved/ into the in-memory Practice Brain. Ignored on GCP.
+    seed_demo_content: bool = False
     # KNOWN_GAPS §16: run the Guard and the intent agent at the same time
     # (the intent is discarded on an emergency).
     parallel_guard_and_intent: bool = True
