@@ -1,12 +1,12 @@
 # Healthcare AI Front Desk Orchestrator — Product Requirements Document
 
-Dec 10, 2026 · @Naty
+Dec 10, 2026
 
-This PRD defines the Inception-phase requirements for re-architecting PearlDesk's production AI Front Desk — as documented in the PM bootcamp's PearlDesk business case — onto Google Cloud Platform (Gemini, BigQuery Vector Search, FastMCP, Terraform), as a technical portfolio project for Forward Deployed Engineer (FDE) interviews.
+This PRD defines the Inception-phase requirements for re-architecting a fictional production AI front desk for dental practices — as documented in a fictional reference business case — onto Google Cloud Platform (Gemini, BigQuery Vector Search, FastMCP, Terraform), as a technical portfolio project for Forward Deployed Engineer (FDE) interviews.
 
 ## Problem & Context
 
-PearlDesk, Inc. operates "Pearl," an AI voice front desk that answers dental-practice phones 24/7: it books directly into the practice management system (PMS), texts back missed calls, and escalates anything a machine should not handle. In production today it answers 99.3% of calls within 4 rings/20s, contains 71% of calls start-to-finish with no human involvement, and completes 78% of booking-intent calls with no human touch, at a p50 turn latency of 740ms (p95 1,450ms).
+The reference company operates an AI voice front desk that answers dental-practice phones 24/7: it books directly into the practice management system (PMS), texts back missed calls, and escalates anything a machine should not handle. In production today it answers 99.3% of calls within 4 rings/20s, contains 71% of calls start-to-finish with no human involvement, and completes 78% of booking-intent calls with no human touch, at a p50 turn latency of 740ms (p95 1,450ms).
 
 The current stack is a cascaded voice pipeline (STT → LLM → TTS) with a small-fast Guard model, a mid-tier Scheduler model, a versioned per-practice RAG knowledge pack ("Practice Brain"), and an MCP tool layer with one server per PMS integration. Five documented production incidents (INC-104, INC-117, INC-123, INC-131, INC-138 — detailed in Functional Requirements, below) each forced a specific architectural hardening.
 
@@ -14,7 +14,7 @@ This project re-architects that same system on Google Cloud Platform (Gemini, Bi
 
 ## Goal & Scope
 
-Match or beat PearlDesk's production quality bar and baseline metrics on a fully reproducible, infrastructure-as-code GCP stack, with each of the five FDE validation pillars demonstrable end to end: (1) real Gemini implementation, (2) a complete RAG pipeline, (3) multi-agent orchestration with MCP tools, (4) automated GCP deployment, and (5) security, enterprise integrations, and end-to-end observability.
+Match or beat the original product's production quality bar and baseline metrics on a fully reproducible, infrastructure-as-code GCP stack, with each of the five FDE validation pillars demonstrable end to end: (1) real Gemini implementation, (2) a complete RAG pipeline, (3) multi-agent orchestration with MCP tools, (4) automated GCP deployment, and (5) security, enterprise integrations, and end-to-end observability.
 
 In scope: PII/PHI redaction middleware, a cost-routed Guard (Gemini Flash, pinned), a Scheduler agent (Gemini, pinned) orchestrated via Google ADK, a versioned Practice Brain RAG pipeline on BigQuery Vector Search, an intent agent (Gemini) that decides each turn's action, a booking flow that identifies the caller (name + date of birth against a patient registry) before offering open times, a FastMCP tool layer (scheduling, escalation) with idempotent writes, a Post-Guard response check, per-turn telemetry, and Terraform-provisioned infrastructure with a CI/CD pipeline gated by a golden eval set.
 
@@ -26,11 +26,11 @@ In scope: PII/PHI redaction middleware, a cost-routed Guard (Gemini Flash, pinne
 - Spanish-language voice support
 - Payment collection
 - Coverage Check (real-time insurance eligibility verification) — moved to the Post-MVP Roadmap; see "Relationship to the Coverage Check Feature PRD" below
-- A commercial relaunch of PearlDesk — this is a technical blueprint, not a product rebuild
+- A commercial relaunch of the original product — this is a technical blueprint, not a product rebuild
 
 ## Quality Bar (Non-Negotiable)
 
-Inherited unchanged from PearlDesk's production bar. A release that regresses any of these does not ship, whatever else it improves.
+Inherited unchanged from the original product's production bar. A release that regresses any of these does not ship, whatever else it improves.
 
 1. **Right booking** — correct patient, provider, operatory, and duration, written to the PMS and confirmed back to the caller.
 2. **No clinical advice** — describe and schedule, never diagnose or reassure; emergency-shaped calls always reach a human.
@@ -41,7 +41,7 @@ Inherited unchanged from PearlDesk's production bar. A release that regresses an
 
 ## Functional Requirements — Incident-Driven Architecture Decisions
 
-Each requirement below traces to a real documented PearlDesk production incident, not a hypothetical risk.
+Each requirement below traces to a production incident documented in the reference case, not a hypothetical risk.
 
 | Incident | What happened | Requirement in this architecture |
 | --- | --- | --- |
@@ -71,7 +71,7 @@ What was built differs from this PRD's first version in the points below. Each o
 
 ## Success Metrics — Baseline to Match or Beat
 
-PearlDesk's real production baseline. These are the numbers this architecture's own evals and telemetry (Phase 9/10) will be measured against. How each one is measured in this build, which ones cannot be measured without telephony or a real PMS, and the script that computes them from the logs: [`docs/SUCCESS_METRICS.md`](SUCCESS_METRICS.md).
+The original product's production baseline, as documented in the reference case. These are the numbers this architecture's own evals and telemetry (Phase 9/10) will be measured against. How each one is measured in this build, which ones cannot be measured without telephony or a real PMS, and the script that computes them from the logs: [`docs/SUCCESS_METRICS.md`](SUCCESS_METRICS.md).
 
 | Metric | Baseline | Definition |
 | --- | --- | --- |
@@ -86,7 +86,7 @@ PearlDesk's real production baseline. These are the numbers this architecture's 
 
 ## Evaluation Scope — MVP vs. Post-MVP Backlog
 
-The Session 7 bootcamp golden eval set (E-01 to E-25 + GAP-01) is not ported in full for the Phase 10 (CI/CD + Evals) build. Scope is prioritized by risk, not coverage breadth.
+The reference case's golden eval set (E-01 to E-25 + GAP-01) is not ported in full for the Phase 10 (CI/CD + Evals) build. Scope is prioritized by risk, not coverage breadth.
 
 **Phase 10 MVP** (build now, \~25–30 engineer-hours): eval harness + code and LLM-as-judge graders, gating CI/CD, covering only the three highest-risk must-pass scenarios:
 
@@ -98,7 +98,7 @@ The Session 7 bootcamp golden eval set (E-01 to E-25 + GAP-01) is not ported in 
 
 ## Relationship to the Coverage Check Feature PRD
 
-The "AI-Feature PRD — Coverage Check" produced in bootcamp Session 7 specs one capability (real-time insurance eligibility verification) inside PearlDesk.
+An earlier "AI-Feature PRD — Coverage Check" specs one capability (real-time insurance eligibility verification) inside the original product.
 
 **Decision (December 2026): Coverage Check is out of the MVP.** It was originally listed as an included capability of the FastMCP tool layer, but it was never built, and it is removed from scope rather than left as an unmet promise. Real eligibility verification needs a payer or clearinghouse API (EDI 270/271), which has the same status as the real PMS integrations: out of scope for this MVP. The approved practice content also tells callers, today, that coverage, deductible and copay cannot be confirmed by phone — so the MVP's behavior and its content agree.
 
@@ -108,7 +108,7 @@ Design agreed for when it is built (see Post-MVP Roadmap):
 
 - **Wiring:** a FastMCP tool (`check_coverage`, plus the `rag_search_practice_brain` tool this PRD originally named) **and** a `coverage` route in the Guard, so `/agents/turn` uses it in the voice flow — not an MCP-only tool that no caller reaches.
 - **What it may say by voice:** policy status only — active or inactive, plan accepted or not. Never deductible or copay amounts; those stay explained at the visit, consistent with the current practice content.
-- **Carried-forward quality bar from the Session 7 PRD:** staleness timestamp + payer citation on every answer, identity verification before any PHI disclosure, voice/SMS asymmetry, cost-capped retries.
+- **Carried-forward quality bar from the Coverage Check PRD:** staleness timestamp + payer citation on every answer, identity verification before any PHI disclosure, voice/SMS asymmetry, cost-capped retries.
 
 ## Post-MVP Roadmap
 
@@ -123,8 +123,8 @@ Capabilities intentionally deferred past this MVP, to keep scope honest rather t
 
 ## Open Questions
 
-- [x] Keep the Session 7 Launch Gate as a narrative artifact in the final architecture write-up? **Decided (December 2026): yes, by role only — no signer names.** It is told as the step from a manual release sign-off to an automated gate: what code can verify (the must-pass scenarios) is enforced by `eval/harness/launch_gate.py` on every push; what it cannot (clinical judgment, regulatory compliance) still needs a human role's sign-off. See `docs/INTERVIEW_NOTES.md`.
+- [x] Keep the reference case's Launch Gate as a narrative artifact in the final architecture write-up? **Decided (December 2026): yes, by role only — no signer names.** It is told as the step from a manual release sign-off to an automated gate: what code can verify (the must-pass scenarios) is enforced by `eval/harness/launch_gate.py` on every push; what it cannot (clinical judgment, regulatory compliance) still needs a human role's sign-off. See `docs/INTERVIEW_NOTES.md`.
 
 ## Sources
 
-PearlDesk Business Case (PM Transition Bootcamp project document) — §4 Quality Bar, §9 Technology Stack & AI Architecture, §10 Metrics Baseline, §11 Incident & Threat History, §13 Regulatory & Compliance Exposure. "AI-Feature PRD — Coverage Check" (Bootcamp Session 7 deliverable).
+A fictional reference business case for a dental-practice AI front desk (quality bar, technology stack and AI architecture, metrics baseline, incident and threat history, regulatory and compliance exposure), and an earlier "AI-Feature PRD — Coverage Check" written against it.

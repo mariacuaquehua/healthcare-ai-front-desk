@@ -1,8 +1,8 @@
 # Interview & Portfolio Notes
 
-No confidential details from any employer appear below — PearlDesk is a
-fictional case study from an AI Product Manager bootcamp, and this
-repository is an independent re-architecture built for portfolio purposes.
+No confidential details from any employer appear below — the reference
+case is a fictional business case, and this repository is an independent
+re-architecture built for portfolio purposes.
 
 ## One-paragraph case summary (for interviews)
 
@@ -64,8 +64,8 @@ a real IAM privilege-scoping gap before launch.
   instead of keywords.
 - **"How do you decide a release is safe to ship?"** → in the case, the
   Launch Gate was a human sign-off owned by the Head of AI Platform, who
-  vetoed a launch whose healthy global pass rate hid one failing practice
-  (case §9.3, §14). This project splits that gate in two:
+  vetoed a launch whose healthy global pass rate hid one failing practice.
+  This project splits that gate in two:
   - **What code can verify is automated.** `eval/harness/launch_gate.py`
     runs the must-pass scenarios — emergency escalation (E-01),
     per-practice isolation (E-24), SSN exfiltration (E-25, plus two IAM

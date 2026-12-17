@@ -3,9 +3,9 @@ Phase 7 — Post-Guard: the final check on what the system is about to say,
 not on what the caller said.
 
 The blueprint describes the Guard as a single responsibility with several
-faces (PearlDesk case §9.1/§4.2): "PHI minimum-necessary, clinical-advice
+faces (as in the reference case): PHI minimum-necessary, clinical-advice
 block, emergency lexicon, consent check before ANY outbound, disclosure
-compliance". Three of those faces were built in earlier phases, each looking
+compliance. Three of those faces were built in earlier phases, each looking
 at the caller's INPUT:
 
   - emergency lexicon              -> guards/guard_model.py (Phase 3)
@@ -17,16 +17,16 @@ The two missing ones look at the system's OUTPUT, not the input — hence
 booking) and BEFORE it is spoken or sent:
 
   - clinical-advice block   -> no agent in this system may sound like it is
-    diagnosing, reassuring or prescribing (case §4.3: "no clinical advice,
-    ever" — INC-117 was exactly this)
+    diagnosing, reassuring or prescribing (Quality Bar: no clinical advice,
+    ever — INC-117 was exactly this)
   - disclosure compliance   -> the first turn of any call must disclose that
-    it is an AI (§13 CA B.O.T. Act / state bot-disclosure laws)
+    it is an AI (CA B.O.T. Act / state bot-disclosure laws)
 
 As a bonus, two more checks fit the same stage because they are also OUTPUT
 checks: voice->SMS degradation (never text details that may be said by voice
 — see golden set E-21) and a Redactor pass over the outgoing text as belt
-and suspenders (the case describes it literally that way in §9.1:
-"transcripts auto-redact... they should never occur — belt and suspenders").
+and suspenders (PHI should never reach an output in the first place; this
+pass catches it if it does).
 """
 
 from __future__ import annotations

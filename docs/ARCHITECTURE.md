@@ -12,7 +12,7 @@ Companion doc (Inception-phase PRD, AI-DLC methodology):
 
 ## The five incidents this architecture answers
 
-PearlDesk's business case describes five production incidents. Every
+The reference case describes five production incidents. Every
 major design decision in this codebase traces back to one of them —
 this is the rubric a senior reviewer should grade the architecture
 against, not a generic "best practices" checklist.

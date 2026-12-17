@@ -39,11 +39,11 @@ def test_demo_faq_ingests_and_promotes_without_error():
     assert len(hits) == len(rows)  # everything written is active and searchable after the promote
 
 
-def test_demo_faq_stays_within_pearl_scope():
+def test_demo_faq_stays_within_product_scope():
     """
     A content guardrail, not a code one: the approved FAQ must never
-    promise to verify insurance coverage (out of Pearl's scope today, §4 of
-    the case) or to take payments over the phone (also out of scope) — if
+    promise to verify insurance coverage (out of the product's scope) or
+    to take payments over the phone (also out of scope) — if
     someone edits v1.md and crosses that line by accident, this test must
     fail.
     """

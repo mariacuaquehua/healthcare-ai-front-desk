@@ -129,8 +129,8 @@ class Settings(BaseSettings):
     dlp_inspect_template: str = ""
     dlp_deidentify_template: str = ""
 
-    # Phase 8: real PMS credentials (Open Dental — the only PMS in the case
-    # with an open, documented API, Business Case §7.3). It is not GCP, so
+    # Phase 8: real PMS credentials (Open Dental — the only PMS in the
+    # reference case with an open, documented API). It is not GCP, so
     # this gate is independent of is_configured_for_gcp: a demo can have GCP
     # configured without an Open Dental test instance connected yet, or vice
     # versa.

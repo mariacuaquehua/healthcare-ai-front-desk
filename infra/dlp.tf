@@ -6,7 +6,7 @@
 # audit/compliance reviews this file, not every microservice.
 #
 # Deliberately minimal scope (Quality Bar #3 — minimum-necessary): only the
-# infoTypes PearlDesk actually handles in a front desk call, not DLP's full
+# infoTypes a dental front desk actually handles in a call, not DLP's full
 # catalog of ~150 infoTypes.
 
 resource "google_data_loss_prevention_inspect_template" "pii_phi" {

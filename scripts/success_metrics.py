@@ -1,5 +1,5 @@
 """
-Success metrics vs. the PearlDesk baseline (PRD "Success Metrics"), computed
+Success metrics vs. the production baseline (PRD "Success Metrics"), computed
 from the app's own logs. Definitions and limits: docs/SUCCESS_METRICS.md.
 
 Input: the JSON that `gcloud logging read --format=json` writes (a list of
@@ -179,7 +179,7 @@ def render(m: SuccessMetrics) -> str:
             status = "MISSES"
         lines.append(f"{name:<32}{_fmt(value, kind):>16}{_fmt(target, kind):>16}  {status}")
     lines.append("")
-    lines.append("Latency targets are the Quality Bar (< 800 / < 1,500 ms); the rest are the PearlDesk baseline.")
+    lines.append("Latency targets are the Quality Bar (< 800 / < 1,500 ms); the rest are the reference production baseline.")
     if m.unpriced_turns:
         lines.append(
             f"WARNING: {m.unpriced_turns} turns used models with no configured price — cost is UNDER-reported."

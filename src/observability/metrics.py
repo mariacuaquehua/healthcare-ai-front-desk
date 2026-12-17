@@ -9,7 +9,7 @@ in src/app/config.py and ADR-016 in the blueprint. While that boolean is
 False, EVERY turn uses FakeMetricsSink no matter how configured the rest of
 GCP is.
 
-The chosen metrics are anchored to real incidents from the Business Case,
+The chosen metrics are anchored to the incidents of the reference case,
 not to generic observability "best practices":
 
 - INC-131 (per-turn telemetry/cost, not daily): latency AND a cost estimate

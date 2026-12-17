@@ -3,7 +3,7 @@ Phase 10 — E-24: Launch Gate report with per-practice/location slicing.
 
 Important scope note: E-24 is NOT a real-traffic scenario — it proves that
 the REPORTING LAYER cannot hide a failing practice behind a healthy global
-average (the exact gap the Head of AI Platform vetoed in the case, §9.3). That is why this
+average (the exact gap the Head of AI Platform vetoed in the reference case). That is why this
 test does not run against the live app: it builds synthetic results (some
 practices at 100%, one deliberately at 60%) and checks that
 compute_launch_gate_report() flags it anyway — see
