@@ -1,0 +1,74 @@
+"""Local demo (README "Try it on your machine"): the repository's approved
+content is loaded into the in-memory Practice Brain at startup, only when
+SEED_DEMO_CONTENT is on and never on GCP."""
+
+from fastapi.testclient import TestClient
+
+from src.app import main
+from src.rag.demo_seed import seed_demo_content
+from src.rag.embedder import FakeEmbedder
+from src.rag.practice_brain import InMemoryPracticeBrainWriter
+
+
+def _answers(writer, embedder, question="What are your office hours?"):
+    [embedding] = embedder.embed([question])
+    return writer.search("demo-practice", embedding, 3)
+
+
+def test_seed_loads_and_activates_the_latest_approved_version():
+    embedder, writer = FakeEmbedder(), InMemoryPracticeBrainWriter()
+    seeded = seed_demo_content(embedder, writer)
+    assert [practice for practice, _version in seeded] == ["demo-practice"]
+    assert _answers(writer, embedder)
+
+
+def _start_app(monkeypatch, **overrides):
+    writer = InMemoryPracticeBrainWriter()
+    monkeypatch.setattr(main, "settings", main.settings.model_copy(update=overrides))
+    monkeypatch.setattr(main, "get_writer", lambda settings: writer)
+    with TestClient(main.app):  # runs the lifespan
+        pass
+    return writer
+
+
+def test_the_app_seeds_the_demo_content_at_startup_when_asked(monkeypatch):
+    writer = _start_app(monkeypatch, seed_demo_content=True)
+    assert _answers(writer, FakeEmbedder())
+
+
+def test_the_readme_demo_script_behaves_as_documented():
+    """Every row of the README's "two-minute script", on the local stand-ins."""
+    seed_demo_content(main.get_embedder(main.settings), main.get_writer(main.settings))
+    client = TestClient(main.app)
+
+    def turn(text, call_id):
+        response = client.post("/agents/turn", json={"practice_id": "demo-practice", "caller_text": text, "call_id": call_id})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    faq = turn("What are your office hours?", "readme-faq")
+    assert faq["route"] == "faq" and faq["sources"]
+    assert turn("My face is swelling and I can't breathe", "readme-emergency")["route"] == "emergency"
+
+    steps = [turn(text, "readme-book")["booking_step"] for text in (
+        "I'd like to book a cleaning", "Ana Lopez", "March 14, 1990", "anything on Thursday afternoon?",
+    )]
+    assert steps == ["ask_name", "ask_dob", "offer", "offer"]
+    booked = turn("the first one", "readme-book")
+    assert booked["booking_step"] in ("booked", "already_booked") and booked["booking_confirmation_id"]
+    again = [turn(text, "readme-again") for text in (
+        "I'd like to book a cleaning", "Ana Lopez", "March 14, 1990", "the first one",
+    )]
+    assert again[-1]["booking_step"] == "already_booked"
+    assert again[-1]["booking_confirmation_id"] == booked["booking_confirmation_id"]
+
+    unknown = [turn(text, "readme-unknown")["booking_step"] for text in (
+        "I'd like to book a cleaning", "Test Caller", "January 2, 1980", "Test Caller", "January 2, 1980",
+    )]
+    assert unknown[-3:] == ["not_found_retry", "ask_dob", "handoff_not_found"]
+
+
+def test_no_seeding_by_default_nor_on_gcp(monkeypatch):
+    assert not _answers(_start_app(monkeypatch), FakeEmbedder())
+    on_gcp = _start_app(monkeypatch, seed_demo_content=True, gcp_project_id="some-project")
+    assert not _answers(on_gcp, FakeEmbedder())

@@ -1,0 +1,21 @@
+# Keep the build context small and free of secrets: the image only copies
+# requirements.txt, src/ and content/, but everything not listed here is
+# still sent to the Docker daemon (and to the CD runner).
+.git
+.github
+.venv
+venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.idea
+.vscode
+.env
+.env.*
+infra
+docs
+tests
+eval
+scripts
+patient.sql
+*.log

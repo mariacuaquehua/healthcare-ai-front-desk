@@ -1,0 +1,111 @@
+# CD (ADR-039): after CI passes on main, build the image tagged with the
+# commit SHA, push it to Artifact Registry and roll it out to the Cloud Run
+# service and the ingest job.
+#
+# - Runs only when the `ci` workflow COMPLETED SUCCESSFULLY for a push to
+#   main (workflow_run), so a red CI never deploys. It checks out exactly
+#   the commit CI tested (head_sha), not whatever main is now.
+# - Authenticates with Workload Identity Federation (infra/wif.tf): no
+#   service account key. Google only issues the token for this repository
+#   on refs/heads/main.
+# - Deploys the image ONLY. Terraform (infrastructure, IAM) is still planned
+#   and applied by a person (RUNBOOK §3.3), so the deployer has no rights
+#   over it.
+# - The project id is a secret, so GitHub masks it in the logs of this
+#   public repository (it is also kept out of git, like terraform.tfvars).
+#
+# Setup (once): infra/README.md, "CD from GitHub Actions". In the GitHub
+# environment "main" (Settings → Environments → main):
+#   secrets:   GCP_PROJECT_ID, WIF_PROVIDER, DEPLOY_SERVICE_ACCOUNT
+#   variables: GCP_REGION, CLOUD_RUN_SERVICE, INGEST_JOB
+
+name: deploy
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch: # manual re-deploy of main's current commit
+
+permissions:
+  contents: read
+  id-token: write # the OIDC token Workload Identity Federation exchanges
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false # never interrupt a rollout half-way
+
+jobs:
+  deploy:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The secrets and variables live in the GitHub environment "main": a job
+    # only sees an environment's values if it names it here. Protection
+    # rules on the environment (required reviewers, branch policy) also
+    # apply to every deploy.
+    environment: main
+    env:
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      REGION: ${{ vars.GCP_REGION }}
+      IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/healthcare-ai/app
+    steps:
+      # Fail fast, naming the culprit, instead of after a 5-minute build.
+      # Variables are not secret, so their values can be shown.
+      - name: Check the environment's variables and secrets
+        env:
+          CLOUD_RUN_SERVICE: ${{ vars.CLOUD_RUN_SERVICE }}
+          INGEST_JOB: ${{ vars.INGEST_JOB }}
+          HAS_PROJECT: ${{ secrets.GCP_PROJECT_ID != '' }}
+          HAS_PROVIDER: ${{ secrets.WIF_PROVIDER != '' }}
+          HAS_DEPLOYER: ${{ secrets.DEPLOY_SERVICE_ACCOUNT != '' }}
+        run: |
+          ok=true
+          for name in REGION CLOUD_RUN_SERVICE INGEST_JOB; do
+            value="${!name}"
+            if [[ ! "$value" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+              echo "::error::Variable ${name/REGION/GCP_REGION} is empty or not a valid name: '$value' (lowercase letters, digits and dashes only)."
+              ok=false
+            fi
+          done
+          for pair in "GCP_PROJECT_ID:$HAS_PROJECT" "WIF_PROVIDER:$HAS_PROVIDER" "DEPLOY_SERVICE_ACCOUNT:$HAS_DEPLOYER"; do
+            if [[ "${pair#*:}" != "true" ]]; then
+              echo "::error::Secret ${pair%%:*} is missing from the 'main' environment."
+              ok=false
+            fi
+          done
+          $ok
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.DEPLOY_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build and push the image
+        run: |
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          docker build -t "$IMAGE:$SHA" .
+          docker push "$IMAGE:$SHA"
+
+      - name: Deploy the Cloud Run service
+        env:
+          CLOUD_RUN_SERVICE: ${{ vars.CLOUD_RUN_SERVICE }}
+        run: gcloud run services update "$CLOUD_RUN_SERVICE" --image="$IMAGE:$SHA" --region="$REGION" --quiet
+
+      - name: Deploy the ingest job (same image)
+        env:
+          INGEST_JOB: ${{ vars.INGEST_JOB }}
+        run: gcloud run jobs update "$INGEST_JOB" --image="$IMAGE:$SHA" --region="$REGION" --quiet
+
+      - name: Summary
+        run: echo "Deployed commit \`$SHA\` to the Cloud Run service and the ingest job." >> "$GITHUB_STEP_SUMMARY"
