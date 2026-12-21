@@ -196,6 +196,69 @@ Then follow [`infra/README.md`](infra/README.md) for the one-time setup and
 service is private by design (no `allUsers` invoker): reach it with
 `gcloud run services proxy`, using an identity that has `roles/run.invoker`.
 
+#### GitHub environment for automatic deploys (CD)
+
+`.github/workflows/deploy.yml` builds and deploys the image after CI passes
+on `main`. It authenticates with Workload Identity Federation (no service
+account key) and reads its settings from a GitHub **environment** named
+`main`. Set it up once, after the first `terraform apply`:
+
+1. Enable CD in `infra/terraform.tfvars`, with **this** repository's
+   `owner/repo`, then plan and apply. Only runs of that repository on
+   `refs/heads/main` can get a token, so if you fork, rename or move the
+   repository, update `github_repository` and apply again.
+
+   ```hcl
+   enable_cd         = true
+   github_repository = "<owner>/<repo>"
+   ```
+
+2. Read the values from Terraform:
+
+   ```bash
+   terraform -chdir=infra output -raw cd_workload_identity_provider  # WIF_PROVIDER
+   terraform -chdir=infra output -raw cd_deployer_service_account    # DEPLOY_SERVICE_ACCOUNT
+   terraform -chdir=infra output -raw cloud_run_service_name         # CLOUD_RUN_SERVICE
+   terraform -chdir=infra output -raw ingest_job_name                # INGEST_JOB
+   ```
+
+3. In GitHub → **Settings → Environments → New environment**, create `main`
+   and add these inside it (not as repository-level secrets: the job only
+   sees the values of the environment it names):
+
+   | Name | Kind | Value |
+   |---|---|---|
+   | `GCP_PROJECT_ID` | Secret | Your GCP project id |
+   | `WIF_PROVIDER` | Secret | `cd_workload_identity_provider` output (`projects/<number>/locations/global/workloadIdentityPools/...`) |
+   | `DEPLOY_SERVICE_ACCOUNT` | Secret | `cd_deployer_service_account` output (`hcfd-deploy-<env>@<project>.iam.gserviceaccount.com`) |
+   | `GCP_REGION` | Variable | Same region as `terraform.tfvars`, e.g. `us-central1` |
+   | `CLOUD_RUN_SERVICE` | Variable | `cloud_run_service_name` output, e.g. `healthcare-ai-front-desk-dev` |
+   | `INGEST_JOB` | Variable | `ingest_job_name` output |
+
+   Paste the text the commands print, without quotes. The project id is a
+   secret so GitHub masks it in the logs of a public repository.
+
+   Or with the [GitHub CLI](https://cli.github.com/), from the repository
+   root (`gh secret set` reads the value from stdin):
+
+   ```bash
+   gh api -X PUT "repos/{owner}/{repo}/environments/main"   # creates the environment
+
+   echo -n "<your-project-id>" | gh secret set GCP_PROJECT_ID --env main
+   terraform -chdir=infra output -raw cd_workload_identity_provider | gh secret set WIF_PROVIDER --env main
+   terraform -chdir=infra output -raw cd_deployer_service_account   | gh secret set DEPLOY_SERVICE_ACCOUNT --env main
+
+   gh variable set GCP_REGION        --env main --body "us-central1"
+   gh variable set CLOUD_RUN_SERVICE --env main --body "$(terraform -chdir=infra output -raw cloud_run_service_name)"
+   gh variable set INGEST_JOB        --env main --body "$(terraform -chdir=infra output -raw ingest_job_name)"
+   ```
+
+4. Push to `main`, or run the `deploy` workflow by hand from the Actions
+   tab. Its first step checks all six values and names any that is missing
+   or malformed before it starts the build.
+
+Full detail and what the apply creates: [`infra/README.md`](infra/README.md#cd-from-github-actions-adr-039).
+
 ## Practice knowledge: the source of truth
 
 The agent answers FAQ questions **only** from content a practice has
