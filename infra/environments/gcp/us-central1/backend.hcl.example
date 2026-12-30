@@ -1,0 +1,4 @@
+# Copy to backend.hcl in this folder (gitignored) and set your bucket, then:
+#   terraform -chdir=infra/environments/gcp/us-central1 init -backend-config=backend.hcl
+# The bucket is created once by hand: README.md, "Deploy your own copy".
+bucket = "<PROJECT_ID>-tfstate"

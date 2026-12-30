@@ -1,0 +1,55 @@
+# The GCP environment: wires infra/modules/gcp for one project in us-central1.
+
+module "gcp" {
+  source = "../../../modules/gcp"
+
+  project_id                      = var.project_id
+  region                          = var.region
+  environment                     = var.environment
+  app_name                        = var.app_name
+  container_image                 = var.container_image
+  cloud_run_min_instances         = var.cloud_run_min_instances
+  cloud_run_max_instances         = var.cloud_run_max_instances
+  cloud_run_cpu                   = var.cloud_run_cpu
+  cloud_run_memory                = var.cloud_run_memory
+  alert_notification_email        = var.alert_notification_email
+  enable_turn_alerting            = var.enable_turn_alerting
+  latency_p95_alert_ms            = var.latency_p95_alert_ms
+  cost_per_turn_alert_usd         = var.cost_per_turn_alert_usd
+  turns_per_5min_alert            = var.turns_per_5min_alert
+  model_fallbacks_per_5min_alert  = var.model_fallbacks_per_5min_alert
+  model_prices_usd_per_mtok       = var.model_prices_usd_per_mtok
+  rate_limit_per_phone_per_minute = var.rate_limit_per_phone_per_minute
+  rate_limit_per_ip_per_minute    = var.rate_limit_per_ip_per_minute
+  rate_limit_global_per_minute    = var.rate_limit_global_per_minute
+  call_cost_budget_usd            = var.call_cost_budget_usd
+  call_max_turns                  = var.call_max_turns
+  call_session_idle_minutes       = var.call_session_idle_minutes
+  booking_completion_rate_alert   = var.booking_completion_rate_alert
+  booking_alert_min_calls         = var.booking_alert_min_calls
+  booking_alert_window            = var.booking_alert_window
+  ingest_schedule                 = var.ingest_schedule
+  ingest_schedule_time_zone       = var.ingest_schedule_time_zone
+  enable_ingest_schedule          = var.enable_ingest_schedule
+  ingest_max_versions_per_run     = var.ingest_max_versions_per_run
+  practice_timezone               = var.practice_timezone
+  test_data_ttl_days              = var.test_data_ttl_days
+  booking_tools_transport         = var.booking_tools_transport
+  enable_cd                       = var.enable_cd
+  github_repository               = var.github_repository
+  artifact_registry_repository    = var.artifact_registry_repository
+  enable_public_edge              = var.enable_public_edge
+  domain_name                     = var.domain_name
+  labels                          = var.labels
+  caller_messages_per_day         = var.caller_messages_per_day
+  twilio_public_base_url          = var.twilio_public_base_url
+  twilio_practices                = var.twilio_practices
+  staff_phone_number              = var.staff_phone_number
+  enable_twilio_voice             = var.enable_twilio_voice
+  twilio_allowed_callers          = var.twilio_allowed_callers
+  twilio_speech_hints             = var.twilio_speech_hints
+  enable_twilio_webhook_key       = var.enable_twilio_webhook_key
+  voice_speaker                   = var.voice_speaker
+  model_voice                     = var.model_voice
+  twilio_voice                    = var.twilio_voice
+}

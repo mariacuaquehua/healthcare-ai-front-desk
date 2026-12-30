@@ -21,6 +21,10 @@ venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
+*.egg-info/
+# LangGraph Studio keeps what was typed in its chats.
+.langgraph_api/
 
 # --- Local config / secrets ---
 .env
@@ -30,9 +34,15 @@ __pycache__/
 *-key.json
 application_default_credentials.json
 
+# --- Registration statement (scripts/patient_record.py): holds a patient code ---
+patient.sql
+
 # --- Exported logs (scripts/success_metrics.py input) ---
 logs.json
 *.logs.json
+
+# --- Claude Code: personal settings ---
+.claude/settings.local.json
 
 # --- IDE / OS ---
 .idea/

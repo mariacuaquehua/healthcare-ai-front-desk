@@ -1,0 +1,69 @@
+[build-system]
+requires = ["setuptools>=78.1.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-front-desk-healthcare"
+version = "0.5.0"
+description = "Healthcare AI front desk: one LangGraph agent, cloud adapters selected by CLOUD_PROVIDER."
+requires-python = ">=3.12"
+license = { file = "LICENSE" }
+
+# The packages the app needs, with the versions it accepts. The Docker
+# image and CI install the exact versions of requirements.txt, which is
+# generated from here: docs/RUNBOOK.md, "Update the libraries".
+# google-cloud-monitoring is left out on purpose: it has no budget alert.
+dependencies = [
+    "langgraph>=1.3,<2.0",
+    "langchain-core>=1.4.7,<2.0",
+    "typing-extensions>=4.12",
+    "fastapi>=0.115.6",
+    "uvicorn[standard]>=0.34.0",
+    "pydantic>=2.10.4",
+    "pydantic-settings>=2.7.1",
+    "fastmcp>=3.0,<4.0",  # only for src/mcp_server/server.py
+    "jinja2>=3.1.4",
+    "tzdata>=2024.1",  # slim images may lack time zones (ADR-038)
+    "httpx>=0.28.1",
+    "twilio>=9.14.1,<10",  # only checks signatures; no API is called
+]
+
+[project.optional-dependencies]
+gcp = [
+    "google-genai>=1.3.0",
+    "google-cloud-dlp>=3.26.0",
+    "google-cloud-bigquery>=3.27.0",
+    "google-cloud-storage>=2.19.0",
+    "google-cloud-firestore>=2.20",
+    "google-cloud-discoveryengine>=0.13",
+    "google-cloud-modelarmor>=0.2.8",
+]
+# An `aws` extra arrives with Phase 2 (front_desk_agent/utils/providers/aws_adapter.py).
+studio = ["langgraph-cli[inmem]>=0.4"]
+dev = ["pytest==8.3.4"]
+
+[tool.setuptools.packages.find]
+include = ["front_desk_agent*", "src*"]
+
+[tool.setuptools.package-data]
+"src.app" = ["templates/*.html"]
+
+# PEP 8 (CLAUDE.md): `ruff check .` and `ruff format --check .` must pass.
+# 99 columns for code and 72 for comments and docstrings, as PEP 8 allows.
+[tool.ruff]
+line-length = 99
+target-version = "py312"
+preview = true
+
+[tool.ruff.format]
+quote-style = "preserve"  # PEP 8 does not choose between quote styles
+
+[tool.ruff.lint]
+explicit-preview-rules = false
+select = [
+    "E", "W", "F", "N", "D100", "D101", "D102", "D103", "D104", "D300",
+    "I001", "B904", "PLC0415", "RET501", "RET502", "RET503", "TID252",
+]
+
+[tool.ruff.lint.pycodestyle]
+max-doc-length = 72

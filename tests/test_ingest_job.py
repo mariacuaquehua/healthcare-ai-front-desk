@@ -30,6 +30,7 @@ def _live(writer) -> dict[str, str]:
 
 
 def test_ingests_and_promotes_the_latest_approved_version_and_never_reads_staging():
+    """The job publishes the latest approved version, never a draft."""
     objects = {
         "approved/.keep": "placeholder",
         "approved/acme/v1.md": _DOC,
@@ -50,13 +51,17 @@ def test_ingests_and_promotes_the_latest_approved_version_and_never_reads_stagin
 
 
 def test_new_version_replaces_the_live_one():
+    """A newer approved version takes the place of the live one."""
     writer = InMemoryPracticeBrainWriter()
     run_ingest_job(_source({"approved/acme/v1.md": _DOC}), writer, FakeEmbedder())
-    run_ingest_job(_source({"approved/acme/v1.md": _DOC, "approved/acme/v2.md": _DOC}), writer, FakeEmbedder())
+    run_ingest_job(
+        _source({"approved/acme/v1.md": _DOC, "approved/acme/v2.md": _DOC}), writer, FakeEmbedder()
+    )
     assert _live(writer) == {"acme": "v2"}
 
 
 def test_idle_run_costs_no_embeddings_and_changes_nothing():
+    """With nothing new, the job makes no embeddings and no changes."""
     source = _source({"approved/acme/v1.md": _DOC})
     writer = InMemoryPracticeBrainWriter()
     run_ingest_job(source, writer, FakeEmbedder())
@@ -72,10 +77,17 @@ def test_idle_run_costs_no_embeddings_and_changes_nothing():
 
 
 def test_ingested_but_unpublished_version_is_promoted_without_reingesting():
-    """Recovers a run where ingestion succeeded and the promotion failed."""
+    """Recovers a run where ingestion succeeded and the promotion
+    failed."""
     writer = InMemoryPracticeBrainWriter()
-    ingest_document(practice_id="acme", version_id="v1", source_uri="x", document_text=_DOC,
-                    embedder=FakeEmbedder(), writer=writer)  # inactive
+    ingest_document(
+        practice_id="acme",
+        version_id="v1",
+        source_uri="x",
+        document_text=_DOC,
+        embedder=FakeEmbedder(),
+        writer=writer,
+    )  # inactive
     embedder = _CountingEmbedder()
 
     report = run_ingest_job(_source({"approved/acme/v1.md": _DOC}), writer, embedder)
@@ -86,11 +98,15 @@ def test_ingested_but_unpublished_version_is_promoted_without_reingesting():
 
 
 def test_empty_approved_document_is_never_published():
+    """An empty document is never made live."""
     writer = InMemoryPracticeBrainWriter()
     run_ingest_job(_source({"approved/acme/v1.md": _DOC}), writer, FakeEmbedder())
 
-    report = run_ingest_job(_source({"approved/acme/v1.md": _DOC, "approved/acme/v2.md": "   "}),
-                            writer, FakeEmbedder())
+    report = run_ingest_job(
+        _source({"approved/acme/v1.md": _DOC, "approved/acme/v2.md": "   "}),
+        writer,
+        FakeEmbedder(),
+    )
 
     assert report.failed == [("acme", "v2", "ValueError")]
     assert not report.ok
@@ -98,9 +114,14 @@ def test_empty_approved_document_is_never_published():
 
 
 def test_rollback_holds_once_the_bad_version_leaves_approved():
+    """A rollback stays once the bad version is out of approved/."""
     writer = InMemoryPracticeBrainWriter()
-    run_ingest_job(_source({"approved/acme/v1.md": _DOC}), writer, FakeEmbedder())  # week 1: v1 live
-    run_ingest_job(_source({"approved/acme/v1.md": _DOC, "approved/acme/v2.md": _DOC}), writer, FakeEmbedder())
+    run_ingest_job(
+        _source({"approved/acme/v1.md": _DOC}), writer, FakeEmbedder()
+    )  # week 1: v1 live
+    run_ingest_job(
+        _source({"approved/acme/v1.md": _DOC, "approved/acme/v2.md": _DOC}), writer, FakeEmbedder()
+    )
     assert _live(writer) == {"acme": "v2"}  # week 2: v2 live — and it turns out to be wrong
     # Rollback: remove v2 from approved/, then promote v1 by hand.
     promote_version("acme", "v1", writer)
@@ -112,9 +133,12 @@ def test_rollback_holds_once_the_bad_version_leaves_approved():
 
 
 def test_per_run_cap_limits_embeddings_spend():
+    """One run ingests up to its cap and reports the rest as skipped."""
     objects = {f"approved/practice-{i}/v1.md": _DOC for i in range(5)}
     embedder = _CountingEmbedder()
-    report = run_ingest_job(_source(objects), InMemoryPracticeBrainWriter(), embedder, max_versions=2)
+    report = run_ingest_job(
+        _source(objects), InMemoryPracticeBrainWriter(), embedder, max_versions=2
+    )
 
     assert len(report.ingested) == 2 and len(report.promoted) == 2
     assert embedder.calls == 2
@@ -122,6 +146,8 @@ def test_per_run_cap_limits_embeddings_spend():
 
 
 def test_one_failing_document_does_not_stop_the_others():
+    """One document failing does not stop the rest of the run."""
+
     class _FlakySource:
         def __init__(self, inner):
             self._inner = inner

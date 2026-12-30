@@ -2,12 +2,12 @@
 Phase 4 — Practice Brain chunking.
 
 Splits a document into ~512-token chunks with a 50-token overlap, as the
-blueprint specifies. Token counting here is a word-based APPROXIMATION (it
-does not use a real tokenizer such as tiktoken or the Vertex AI token
-counter, which are not guaranteed in every environment) — good enough to set
-the chunk size, but before measuring real latency/cost against a model's
-context limit, replace `_approx_token_count` with the real tokenizer of the
-model in use.
+blueprint specifies. Token counting here is a word-based APPROXIMATION
+(it does not use a real tokenizer such as tiktoken or the Vertex AI
+token counter, which are not guaranteed in every environment) — good
+enough to set the chunk size, but before measuring real latency/cost
+against a model's context limit, replace `_approx_token_count` with the
+real tokenizer of the model in use.
 """
 
 from __future__ import annotations
@@ -17,6 +17,8 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Chunk:
+    """One piece of a document."""
+
     chunk_index: int
     text: str
     token_count: int

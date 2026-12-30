@@ -8,6 +8,7 @@ client = TestClient(app)
 
 
 def test_simulator_page_loads():
+    """The call simulator page loads and calls the turn endpoint."""
     response = client.get("/simulator")
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]

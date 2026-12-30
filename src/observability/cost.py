@@ -1,26 +1,29 @@
 """
 INC-4 — per-turn cost estimate.
 
-The original incident was a cost spike hidden by DAILY aggregates. The fix in
-the PRD is per-turn telemetry: every individual turn carries its own cost, so
-an alert can fire on one anomalous turn or a burst of turns within minutes.
+The original incident was a cost spike hidden by DAILY aggregates. The
+fix in the PRD is per-turn telemetry: every individual turn carries its
+own cost, so an alert can fire on one anomalous turn or a burst of turns
+within minutes.
 
 How it works: every real model call (VertexAIGuard, VertexAIPostGuard,
-VertexAIEmbedder, the ADK FAQ agent) reports its token usage into a
+VertexAIEmbedder, ModelComposer) reports its token usage into a
 per-turn accumulator held in a ContextVar. `/agents/turn` opens the
 accumulator before the orchestrator runs and prices it afterwards. Fake
 backends report nothing — they really cost $0.
 
-Token counts come from the response's `usage_metadata` when the SDK provides
-it. When it does not, they are ESTIMATED as characters / 4 and the turn is
-marked `estimated=True`, so a dashboard can tell measured from guessed.
+Token counts come from the response's `usage_metadata` when the SDK
+provides it. When it does not, they are ESTIMATED as characters / 4 and
+the turn is marked `estimated=True`, so a dashboard can tell measured
+from guessed.
 
-Prices are NOT hard-coded: they change, and a wrong constant in code would
-make every alert threshold silently wrong. They come from
-Settings.model_prices_usd_per_mtok (env MODEL_PRICES_USD_PER_MTOK, a JSON map
-of model -> [input_usd_per_million_tokens, output_usd_per_million_tokens]),
-set from Terraform. A model with tokens but no price is reported in
-`unpriced_models` instead of being counted as free without saying so.
+Prices are NOT hard-coded: they change, and a wrong constant in code
+would make every alert threshold silently wrong. They come from
+Settings.model_prices_usd_per_mtok (env MODEL_PRICES_USD_PER_MTOK, a
+JSON map of model -> [input_usd_per_million_tokens,
+output_usd_per_million_tokens]), set from Terraform. A model with tokens
+but no price is reported in `unpriced_models` instead of being counted
+as free without saying so.
 """
 
 from __future__ import annotations
@@ -33,6 +36,8 @@ _CHARS_PER_TOKEN = 4
 
 @dataclass
 class ModelUsage:
+    """One model call's tokens."""
+
     model: str
     input_tokens: int
     output_tokens: int
@@ -41,11 +46,15 @@ class ModelUsage:
 
 @dataclass
 class TurnUsage:
+    """Every model call of one turn."""
+
     calls: list[ModelUsage] = field(default_factory=list)
 
 
 @dataclass
 class TurnCost:
+    """One turn's estimated cost."""
+
     est_cost_usd: float
     input_tokens: int
     output_tokens: int
@@ -54,7 +63,9 @@ class TurnCost:
     unpriced_models: list[str]
 
 
-_turn_usage_var: contextvars.ContextVar[TurnUsage | None] = contextvars.ContextVar("turn_usage", default=None)
+_turn_usage_var: contextvars.ContextVar[TurnUsage | None] = contextvars.ContextVar(
+    "turn_usage", default=None
+)
 
 
 def start_turn_usage() -> TurnUsage:
@@ -65,24 +76,34 @@ def start_turn_usage() -> TurnUsage:
 
 
 def estimate_tokens(text: str | None) -> int:
+    """Estimate a text's tokens when the SDK reports none."""
     if not text:
         return 0
     return max(1, len(text) // _CHARS_PER_TOKEN)
 
 
-def record_model_usage(model: str, *, input_tokens: int, output_tokens: int, estimated: bool = False) -> None:
-    """Adds one model call to the current turn. A no-op outside a turn (e.g.
-    /rag/ingest or a direct /guards/classify call), so callers never need to
-    know whether a turn is open."""
+def record_model_usage(
+    model: str, *, input_tokens: int, output_tokens: int, estimated: bool = False
+) -> None:
+    """Adds one model call to the current turn. A no-op outside a turn
+    (e.g. /rag/ingest or a direct /guards/classify call), so callers
+    never need to know whether a turn is open."""
     usage = _turn_usage_var.get()
     if usage is None:
         return
     usage.calls.append(
-        ModelUsage(model=model, input_tokens=int(input_tokens), output_tokens=int(output_tokens), estimated=estimated)
+        ModelUsage(
+            model=model,
+            input_tokens=int(input_tokens),
+            output_tokens=int(output_tokens),
+            estimated=estimated,
+        )
     )
 
 
-def record_usage_from_response(model: str, response, *, prompt_text: str, output_text: str | None = None) -> None:
+def record_usage_from_response(
+    model: str, response, *, prompt_text: str, output_text: str | None = None
+) -> None:
     """Reads google-genai `usage_metadata` (prompt_token_count /
     candidates_token_count) when present; otherwise estimates from text
     length. Never raises: telemetry must not break a patient's turn."""
@@ -106,6 +127,7 @@ def record_usage_from_response(model: str, response, *, prompt_text: str, output
 
 
 def price_turn(usage: TurnUsage, prices_usd_per_mtok: dict[str, list[float]]) -> TurnCost:
+    """Price a turn's tokens; unknown models are listed."""
     cost = 0.0
     unpriced: set[str] = set()
     for call in usage.calls:
@@ -115,7 +137,10 @@ def price_turn(usage: TurnUsage, prices_usd_per_mtok: dict[str, list[float]]) ->
                 unpriced.add(call.model)
             continue
         input_price, output_price = (list(price) + [0.0, 0.0])[:2]
-        cost += call.input_tokens / 1_000_000 * input_price + call.output_tokens / 1_000_000 * output_price
+        cost += (
+            call.input_tokens / 1_000_000 * input_price
+            + call.output_tokens / 1_000_000 * output_price
+        )
     return TurnCost(
         est_cost_usd=round(cost, 8),
         input_tokens=sum(c.input_tokens for c in usage.calls),

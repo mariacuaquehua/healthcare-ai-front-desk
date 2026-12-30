@@ -1,0 +1,47 @@
+# A real phone call to the app on this computer (docs/RUNBOOK.md,
+# "Real phone call").
+#
+#   phone -> Twilio -> tunnel -> edge (only /twilio/) -> app -> GCP
+#
+# The tunnel and the app share no network, so nothing can go around edge.
+name: front-desk-voice
+
+services:
+  app:
+    build: ..
+    image: front-desk:voice-local
+    env_file: .env.voice
+    environment:
+      GOOGLE_APPLICATION_CREDENTIALS: /secrets/adc.json
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - type: bind
+        source: ${HOME}/.config/gcloud/application_default_credentials.json
+        target: /secrets/adc.json
+        read_only: true
+        bind:
+          create_host_path: false
+    security_opt:
+      - label=disable # SELinux (Fedora): read the file without relabeling it
+    networks: [private]
+
+  edge:
+    image: nginx:alpine
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    security_opt:
+      - label=disable
+    networks: [private, public]
+
+  tunnel:
+    image: ngrok/ngrok:3
+    # --inspect=false: ngrok keeps no copy of what the caller says.
+    command: http http://edge:8080 --inspect=false --log=stdout --log-format=logfmt
+    env_file: .env.tunnel # NGROK_AUTHTOKEN only, never the Twilio token
+    depends_on: [edge]
+    networks: [public]
+
+networks:
+  private:
+  public:

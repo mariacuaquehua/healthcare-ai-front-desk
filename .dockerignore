@@ -19,3 +19,4 @@ eval
 scripts
 patient.sql
 *.log
+local_voice

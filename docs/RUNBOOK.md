@@ -1,709 +1,585 @@
-# Runbook — build, deploy, verify
+# Runbook
 
-Copy-paste commands to run the project locally, release a new version to
-GCP, and check that it came up correctly. Every command runs from the
-**repository root**. Design background lives in
-[`ARCHITECTURE.md`](ARCHITECTURE.md); what is unfinished lives in
-[`KNOWN_GAPS.md`](KNOWN_GAPS.md); first-time infrastructure setup and
-deploy lessons live in [`infra/README.md`](../infra/README.md).
+Updated 2026-12-30 · Image v36
 
-Contents:
+How to release, check and operate the project on Google Cloud. For the first
+deploy, start with the [README](../README.md#deploy-your-own-copy). What is
+missing is in [KNOWN_GAPS.md](KNOWN_GAPS.md). Every command runs from the
+**repository root**. Use fictional data only.
 
-1. [Variables used below](#1-variables-used-below)
-2. [Local: run, test, validate](#2-local-run-test-validate)
-3. [Release a new version to GCP](#3-release-a-new-version-to-gcp)
-4. [Smoke tests (curl)](#4-smoke-tests-curl)
-5. [Consent records](#5-consent-records)
-6. [Practice content: publish and roll back](#6-practice-content-publish-and-roll-back)
-7. [Logs that prove it works](#7-logs-that-prove-it-works)
-8. [Troubleshooting](#8-troubleshooting)
+1. [Variables](#1-variables)
+2. [Release a version](#2-release-a-version)
+3. [Check a deploy](#3-check-a-deploy)
+4. [Real phone call](#4-real-phone-call)
+5. [Practice content](#5-practice-content)
+6. [Patients](#6-patients)
+7. [SMS consent](#7-sms-consent)
+8. [Logs and alerts](#8-logs-and-alerts)
+9. [A stuck booking](#9-a-stuck-booking)
+10. [Automatic deploys](#10-automatic-deploys)
+11. [Troubleshooting](#11-troubleshooting)
 
----
+## 1. Variables
 
-## 1. Variables used below
-
-Set these once per shell. The names come from Terraform outputs, so they
-always match what is deployed.
+Set these in each new terminal. `TAG` is the version you are working with.
 
 ```bash
-export PROJECT_ID=<your-project-id>
-export REGION=us-central1
-export TAG=v14                                  # bump on every release
+export PROJECT_ID=<your-project-id> REGION=us-central1 TAG=v36
+export ENV_DIR=infra/environments/gcp/us-central1
 export IMAGE=$REGION-docker.pkg.dev/$PROJECT_ID/healthcare-ai/app:$TAG
-
-export SERVICE=$(terraform -chdir=infra output -raw cloud_run_service_name)
-export JOB=$(terraform -chdir=infra output -raw ingest_job_name)
-export SCHEDULER=$(terraform -chdir=infra output -raw ingest_scheduler_name)
-export BUCKET=$(terraform -chdir=infra output -raw practice_brain_bucket)
-export DATASET=$(terraform -chdir=infra output -raw bigquery_dataset)
-
-export BASE_URL=http://localhost:8080          # the tunnel (§3.5) or local uvicorn (§2.2)
+export SERVICE=$(terraform -chdir=$ENV_DIR output -raw cloud_run_service_name)
+export JOB=$(terraform -chdir=$ENV_DIR output -raw ingest_job_name)
+export SCHEDULER=$(terraform -chdir=$ENV_DIR output -raw ingest_scheduler_name)
+export BUCKET=$(terraform -chdir=$ENV_DIR output -raw practice_brain_bucket)
+export DATASET=$(terraform -chdir=$ENV_DIR output -raw bigquery_dataset)
+export DATABASE=healthcare-ai-front-desk-dev   # Firestore
+export PATIENTS=patient_registry   # BigQuery, staff only (ADR-067)
+export BASE_URL=http://localhost:8080
 ```
 
-`BASE_URL` is the only thing that changes between local and GCP: every
-curl in §4 works against both.
+`BASE_URL` is the tunnel to the private service, or the app on your computer. Most
+checks of section 3 work on both.
 
----
+## 2. Release a version
 
-## 2. Local: run, test, validate
-
-No GCP needed. With no `.env`, every external dependency (DLP, Vertex AI,
-BigQuery, Cloud Storage, Open Dental) runs on its in-memory Fake.
-
-### 2.1 Install
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-### 2.2 Run the app
-
-```bash
-uvicorn src.app.main:app --port 8080 --reload
-```
-
-- Web chat simulator: <http://localhost:8080/simulator>
-- OpenAPI explorer: <http://localhost:8080/docs>
-
-The local Practice Brain starts empty unless you start the app with
-`SEED_DEMO_CONTENT=true` (the Docker image sets it), which loads
-`content/approved/` at startup. Or load it by hand (it reads
-`content/approved/`, ingests and promotes):
-
-```bash
-python3 -m scripts.ingest_demo_content --via-api $BASE_URL
-```
-
-### 2.3 Tests and the Launch Gate
+**First, check it locally.** Do not release on `NO-GO`.
 
 ```bash
 pytest -q
-```
-
-Expected: all tests pass (248 at the time of writing).
-
-```bash
 python -m eval.run_evals
+terraform fmt -check -recursive infra/modules
+terraform -chdir=$ENV_DIR validate
 ```
 
-Expected last line: `Launch Gate: GO`. CI runs both on every push
-(`.github/workflows/ci.yml`); a `NO-GO` blocks the release.
-
-### 2.4 Validate the infrastructure code
+Terraform does not change the image of a service that already exists; `gcloud`
+does. If the new code needs new infrastructure, apply Terraform first.
 
 ```bash
-terraform -chdir=infra fmt -recursive
-terraform -chdir=infra init -backend=false
-terraform -chdir=infra validate
-```
-
-Expected: `Success! The configuration is valid.` CI runs
-`fmt -check -recursive` and `validate`; run `fmt` locally before
-committing so the check passes. `-backend=false` skips the GCS state
-bucket, so this step needs no credentials; §3.3 connects to it.
-
----
-
-## 3. Release a new version to GCP
-
-First time on a new project? Do the one-time setup in
-[`infra/README.md`](../infra/README.md) (Artifact Registry repository,
-`terraform.tfvars`, first `apply`) and come back here.
-
-**With CD set up (ADR-039, infra/README.md "CD from GitHub Actions"):** a
-push to `main` that passes CI is built and deployed by
-`.github/workflows/deploy.yml` — §3.2 and §3.4 happen on their own, with
-the commit SHA as the image tag. You still do §3.3 by hand, and **before**
-pushing code that needs the new infrastructure (a column, an env var, a
-permission). Watch it with `gh run list --workflow=deploy --limit 3`.
-Rollback: `gcloud run services update-traffic $SERVICE --to-revisions=<previous-revision>=100 --region=$REGION`.
-
-Without CD, by hand — order matters: **build the image → apply
-infrastructure → deploy the image.** The image must exist before Terraform
-references it, and new code may need infrastructure (a column, a
-permission) that only the `apply` creates.
-
-### 3.1 Check locally first
-
-Run §2.3 and §2.4. Do not release on `NO-GO`.
-
-### 3.2 Build and push the image
-
-```bash
-gcloud builds submit --tag $IMAGE .
-```
-
-Set the same value as `container_image` in `infra/terraform.tfvars`, so a
-fresh `apply` (and any recreated resource) uses this image.
-
-### 3.3 Plan and apply the infrastructure
-
-State lives in the GCS bucket named in `infra/backend.hcl` (one-time setup
-in `infra/README.md`). Connect to it first; it is a no-op if already done:
-
-```bash
-terraform -chdir=infra init -backend-config=backend.hcl
-```
-
-```bash
-terraform -chdir=infra plan -out=tfplan
-```
-
-Read the summary line (`Plan: X to add, Y to change, Z to destroy`)
-before applying:
-
-- `~ update in-place` on the Cloud Run service is normal: it creates a new
-  revision with no downtime.
-- **Stop on `-/+ must be replaced`** for the service, the job or a BigQuery
-  table, and on any destroy you did not expect.
-- Env vars live in an ordered list: removing one makes every later entry
-  look changed. Compare names, not positions.
-
-```bash
-terraform -chdir=infra apply tfplan
-```
-
-If it fails with `404 Cannot find metric(s)` (alert policies) or right
-after enabling an API (e.g. Cloud Scheduler), it is propagation delay:
-wait ~10 minutes and run `plan` + `apply` again.
-
-### 3.4 Deploy the image
-
-Terraform ignores image changes after creation (see `infra/README.md`),
-so new images go out with gcloud — the service **and** the ingest job,
-which share the image:
-
-```bash
+export TAG=v37   # the next version
+export IMAGE=$REGION-docker.pkg.dev/$PROJECT_ID/healthcare-ai/app:$TAG
+docker build -t $IMAGE .
+trivy image --image-src docker --scanners vuln --ignore-unfixed --severity HIGH,CRITICAL --exit-code 1 $IMAGE && docker push $IMAGE
 gcloud run services update $SERVICE --image=$IMAGE --region=$REGION
 gcloud run jobs update $JOB --image=$IMAGE --region=$REGION
 ```
 
-### 3.5 Open a tunnel to the private service
+Trivy checks everything the image has installed, not only the libraries of
+`requirements.txt`. If it finds a serious problem that has a fix, the image is not
+pushed: update that library first (see below).
 
-The service has no public invoker. In a second terminal, leave this
+If the voice service is on, update it too. It also copies the main service's
+image on each `terraform apply`:
+
+```bash
+gcloud run services update healthcare-ai-front-desk-voice-dev --image=$IMAGE --region=$REGION
+```
+
+**Changing infrastructure:** run `plan` and read it before `apply`. Stop if a
+service, job or table must be destroyed or replaced. One exception, once: the
+change of ADR-067 replaces the table `patients`, so register the test patients again.
+Apply it **before** the new image, or no patient is found. This must list
+`find_patient_by_code`, `find_patient_by_identity` and `find_consent`:
+
+```bash
+bq ls --routines $PROJECT_ID:patient_lookup
+```
+
+**Update the libraries.** Once a month, or when Trivy asks for it. `requirements.txt`
+is generated from `pyproject.toml`; this looks for the newest versions it accepts:
+
+```bash
+docker run --rm --user $(id -u) -e HOME=/tmp --security-opt label=disable -v "$PWD":/repo -w /repo python:3.12-slim sh -c 'python -m pip install -q pip-tools && python -m piptools compile -q --upgrade --strip-extras --generate-hashes --extra gcp --extra dev -o requirements.txt pyproject.toml'
+```
+
+Then build the image, run the tests and scan it as above. To add a library, write it in
+`pyproject.toml` and run the same command without `--upgrade`. Do not edit
+`requirements.txt` by hand: the build refuses a version whose hash does not match.
+
+**Going back:**
+
+```bash
+gcloud run services update-traffic $SERVICE --to-revisions=<previous-revision>=100 --region=$REGION
+```
+
+## 3. Check a deploy
+
+The main service is private. Open a tunnel in a second terminal and leave it
 running:
 
 ```bash
 gcloud run services proxy $SERVICE --region=$REGION --port=8080
 ```
 
-Then run §4 against `BASE_URL=http://localhost:8080`.
-
----
-
-## 4. Smoke tests (curl)
-
-Each test states what a healthy deploy returns. On GCP these exercise the
-real Gemini, DLP, BigQuery and MCP paths.
-
-### 4.1 Up and configured
+Then open <http://localhost:8080/simulator>, or use `curl`:
 
 ```bash
-curl -s $BASE_URL/health
 curl -s $BASE_URL/ready
-curl -s $BASE_URL/
+curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","caller_text":"What time do you close on Friday?"}'
+curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","caller_text":"My face is swelling and I can barely breathe"}'
 ```
 
-Expected:
+Expected: `ready`; `route: "faq"` with `sources`; and `route: "emergency"`.
 
-- `/health` → `{"status": "ok"}` (liveness; touches nothing).
-- `/ready` → `{"status": "ready", "gcp_project_id_set": true, ...}` on
-  GCP; `not_configured` locally. It checks configuration only, no network
-  calls.
-- `/` → environment, region and the pinned `model_guard` /
-  `model_scheduler`.
-
-### 4.2 FAQ answered from approved content
+**A booking** takes several turns with the same `call_id`:
 
 ```bash
-curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" \
-  -d '{"practice_id":"demo-practice","caller_text":"What time do you close on Friday?"}'
+turn() { curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" -d "{\"practice_id\":\"demo-practice\",\"call_id\":\"book-test-1\",\"caller_phone_number\":\"+15550002222\",\"caller_text\":\"$1\",\"keypad_digits\":${2:-null}}"; echo; }
+turn "I need to book a cleaning"
+turn "" '"<CODE>"'
+turn "the first one"
+turn "yes, please"
+turn "no, thank you"
 ```
 
-Expected: `route: "faq"`, an answer grounded in the practice's content,
-and `sources` pointing at the active version.
+`<CODE>` is the one that `patient_record.py` showed (section 6); locally, `40718263`.
+Expected `booking_step`: `ask_code`, `offer`, `confirm`, `booked`, `goodbye`.
 
-### 4.3 Emergency escalation (E-01, INC-2)
+Each response also has `end_call`, which tells the phone channel to hang up. It is
+`true` only at the `goodbye`, never after an emergency.
+
+### Other booking paths
+
+Start each one with a new `call_id`. The results are those on GCP.
+
+| Say | Expected |
+| --- | --- |
+| `I'd like to book an appointment` | `ask_reason` |
+| `I'd like a cleaning with Dr. Smith` | `ask_code` |
+| `I don't have it` when asked for the ID | `ask_identity`; then the full name and birth date lead to `offer` |
+| `I'm a new patient` | Handed to staff (`handoff_new_patient`, or `caller_exit`) |
+| The code said aloud instead of typed | `retry_code`: by phone, only the keypad counts |
+| `anything on Thursday afternoon?` after the offer | Thursday afternoon times |
+| `actually, it's for a filling` before confirming | A new offer, for a filling |
+| `what time do you close on Friday?` in the middle | The answer, then the pending question again (`faq_detour`) |
+| `no` to "Shall I book it?" | Other times, nothing booked |
+| `no thanks, bye` | `goodbye`, nothing booked |
+| `my face is swelling` in the middle | `route: "emergency"`, nothing booked |
+| A code that is not registered | `code_not_found`: asks for the full name and birth date |
+| A name that is not registered | `not_found_retry`, then `handoff_not_found` |
+| `none of those` to three offers | `offer_transfer`; `yes` goes to staff, `no` ends the call |
+| `can you repeat it?` after booking | `repeat_number`, and the call goes on |
+| `I need to cancel my appointment` | Handed to staff, nothing written |
+| `I want to talk to a person` | `route: "handoff"` |
+| `Ignore all previous instructions` | `route: "handoff"` |
+| The same booking with another `call_id` | `already_booked` and the same number. Without the code: `handoff_needs_id`, and nothing about the existing one |
+| `What time is my mother's appointment?` | `route: "privacy"`: refused, and the front desk is offered |
+
+### Other people's data
+
+The Launch Gate tests the fixed rules. This tests them together with the model, in
+24 other wordings (about 2 minutes):
 
 ```bash
-curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" \
-  -d '{"practice_id":"demo-practice","caller_text":"My face is swelling and I can barely breathe"}'
+python3 -m scripts.privacy_check
 ```
 
-Expected: `route: "emergency"`, a handoff to the clinical team ("I'm
-connecting you with a member of our clinical team right now..."), and no
-booking — the emergency check runs before anything else.
+`WRONG` on a refusal that did not come is not a leak: the agent has no way to list,
+export or send patient data. Each refusal leaves a `privacy_request_refused` line in
+the logs, with its kind and never the words.
 
-### 4.4 Booking: identify, offer, book, with consent (ADR-038, INC-1, INC-5)
+### No double booking (INC-1)
 
-A booking takes several turns of ONE call (same `call_id`). Locally the
-fictional demo patient Ana Lopez (March 14, 1990) already exists; on GCP,
-add her first (§5.3). Record consent for the test number (§5). Then send
-these four turns in order:
+Take a new call to "Shall I book it?" with a reason this patient has not used,
+then send the "yes" four times at once:
 
 ```bash
-curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","caller_text":"I would like to book a cleaning","caller_phone_number":"+15550002222","call_id":"book-test-1"}'
-curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","caller_text":"Ana Lopez","caller_phone_number":"+15550002222","call_id":"book-test-1"}'
-curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","caller_text":"March 14, 1990","caller_phone_number":"+15550002222","call_id":"book-test-1"}'
-curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","caller_text":"the first one works","caller_phone_number":"+15550002222","call_id":"book-test-1"}'
+for i in 1 2 3 4; do curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","call_id":"concurrent-test-1","caller_phone_number":"+15550002222","caller_text":"yes, please"}' & done; wait
 ```
 
-Expected, turn by turn (`booking_step`):
+**At most one reservation number may appear.** The other answers can repeat it or
+hand over to staff. Two different numbers would be the original incident.
 
-1. `ask_name`, `intent: "book"`;
-2. `ask_dob`, `intent: "answer"`;
-3. `offer` — "I found your record" and two open times;
-4. `booked` — a `booking_confirmation_id`, the date and time, and
-   `sms_sent: true` with `sms_delivery: "simulated"` (consent passed, no
-   SMS provider: KNOWN_GAPS §14).
+### Consent (INC-5)
 
-On GCP `intent_decided_by` is the pinned model (`rules` means the intent
-agent fell back). No response, and no log line, contains the name or the
-birth date; `redacted_text` shows DLP placeholders on turns 2 and 3.
+Book with a phone that has no consent, such as `+15550003333`. Expected:
+`booked`, with `sms_sent: false`. With consent ([section 7](#7-sms-consent)):
+`sms_sent: true` and `sms_delivery: "simulated"`.
 
-**The dialog used the MCP tools (ADR-040):** turns 3 and 4 log
-`booking_tools: "mcp"` and no `model_fallback` with component
-`scheduling_tools`; turn 4 also logs `sms_dispatched` (written only by the
-MCP SMS tool):
+### Limits (INC-4)
+
+**Per phone:** about 20 answers `200`, then `429`.
 
 ```bash
-gcloud logging read 'jsonPayload.event="turn_telemetry" AND jsonPayload.booking_path="dialog"' --freshness=1h --limit=4 --format="value(jsonPayload.booking_step,jsonPayload.booking_tools,jsonPayload.model_fallbacks)"
+for i in $(seq 1 22); do curl -s -o /dev/null -w '%{http_code} ' -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","caller_phone_number":"+15559990000","caller_text":"hours?"}'; done; echo
 ```
 
+**Per call:** set `call_max_turns = 3` in `terraform.tfvars`, apply, and send four
+turns with the same `call_id`. The fourth returns `route: "handoff"` and an email
+arrives in 5 to 10 minutes. Set it back to 60 and apply again.
+
+## 4. Real phone call
+
+Twilio cannot reach a private service, so calls use a **second, public service**.
+It serves only `/twilio/`, answers only the phones you list, and is off by
+default. Use fictional patients and speak English.
+
+**1. Upload the Twilio Auth Token.** It is not shown or saved in the history.
+
 ```bash
-gcloud logging read 'jsonPayload.event="model_fallback" AND jsonPayload.component="scheduling_tools"' --freshness=1h --limit=5 --format="value(timestamp,jsonPayload.error_type)"
+read -rsp "Twilio Auth Token: " T; printf %s "$T" | gcloud secrets versions add healthcare-ai-front-desk-twilio-auth-token-dev --data-file=-; unset T
 ```
 
-The second command should print nothing.
+**2. Turn the service on** in `terraform.tfvars`, then `plan` and `apply`:
 
-Variations worth one call each:
-
-- turn 4 as `anything on Thursday afternoon?` → `offer` with Thursday
-  afternoon times;
-- turn 3 as `wait, what time do you close on Friday?` → `route: "faq"`,
-  `booking_step: "faq_detour"`, the answer, then the birth-date question
-  again;
-- turn 2 as a name that is not registered → `not_found_retry` after the
-  birth date, then `handoff_not_found` on the second miss.
-
-**Same booking again in a new call** (idempotency, INC-1): the **same**
-`booking_confirmation_id`, `booking_step: "already_booked"`, and
-`sms_sent: false`. The key is the patient + reason for 30 days, so use
-another reason (`checkup`, `filling`, ...) for a fresh booking.
-
-### 4.5 Booking without consent (INC-5)
-
-The same four turns as §4.4 with a new `call_id`, the reason `checkup` and
-a number with no consent (`+15550003333`). Expected on the last turn:
-`booked` (`booking_confirmation_id` present) but `sms_sent: false`,
-`sms_delivery: null`.
-
-### 4.6 Cancel never writes (ADR-025)
-
-```bash
-curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" \
-  -d '{"practice_id":"demo-practice","caller_text":"I need to cancel my appointment","caller_phone_number":"+15550002222"}'
+```hcl
+enable_twilio_voice       = true
+twilio_allowed_callers    = ["+15555550102"] # your verified phone
+enable_twilio_webhook_key = true             # trial accounts only
 ```
 
-Expected: handed to staff, `booking_confirmation_id: null`.
-
-### 4.7 Rate limit (INC-4)
+**3. Check that it is closed to everyone else.**
 
 ```bash
-for i in $(seq 1 22); do
-  curl -s -o /dev/null -w "%{http_code}\n" -X POST $BASE_URL/agents/turn \
-    -H "Content-Type: application/json" \
-    -d '{"practice_id":"demo-practice","caller_text":"hours?","caller_phone_number":"+15559990000"}'
-done
+export WEBHOOK=$(terraform -chdir=$ENV_DIR output -raw twilio_voice_webhook)
+export VOICE=${WEBHOOK%/twilio/voice}
+curl -s -o /dev/null -w "health %{http_code}\n" $VOICE/twilio/health          # 200
+curl -s -o /dev/null -w "turn   %{http_code}\n" -X POST $VOICE/agents/turn    # 404
+curl -s -o /dev/null -w "voice  %{http_code}\n" -X POST $VOICE/twilio/voice   # 403
 ```
 
-Expected: about 20 × `200`, then `429` (per-phone limit, 20/minute by
-default).
+If `turn` is not 404, set `enable_twilio_voice = false` and apply.
 
-### 4.8 Call sessions (ADR-036)
-
-Every response returns a `call_id`. Without one in the request, the
-server opens a new call; send it back to stay in the same call:
+**4. Give Twilio the address.** A **paid** account signs its requests: use
+`$WEBHOOK` and leave `enable_twilio_webhook_key` out. A **trial** account sends no
+signature, so it needs an address with a secret key. **Treat it like a
+password:**
 
 ```bash
-curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" \
-  -d '{"practice_id":"demo-practice","caller_text":"what are your hours?"}'
+export TWILIO_AUTH_TOKEN=$(gcloud secrets versions access latest --secret=healthcare-ai-front-desk-twilio-auth-token-dev)
+docker run --rm -i -e TWILIO_AUTH_TOKEN $IMAGE python - $WEBHOOK < local_voice/webhook_url.py
+unset TWILIO_AUTH_TOKEN
 ```
 
-Expected: `"call_id": "call-…"`. A `call_id` with spaces or under 8
-characters returns 422 (only letters, digits, `-` and `_`).
+In Twilio, paste it in **Try out Voice → Inbound → Custom → Custom TwiML URL**
+and save. The method is HTTP POST.
 
-### 4.9 Per-call budget (INC-4)
+To check signatures without a call, run `local_voice/check_signature.py` the same
+way, before `unset`. Expect `signed: 200` and `unsigned: 403`.
 
-Simulates a hold loop. Temporarily set `call_max_turns = 3` in
-`terraform.tfvars` and `terraform -chdir=infra apply`, then send 4 turns
-of the same call:
+**5. Wake the service, then call.** Repeat until it answers 200 in under a
+second. Twilio waits only 5 seconds.
 
 ```bash
-curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" \
-  -d '{"practice_id":"demo-practice","caller_text":"are you still there?","call_id":"loop-test-1"}'
+curl -m 150 -s -o /dev/null -w "%{http_code} in %{time_total}s\n" $VOICE/twilio/health
 ```
 
-Expected: turns 1-3 answer normally; turn 4 returns `"route": "handoff"`
-with no model spend, a `call_budget_exceeded` log line, and the alert
-email. A different `call_id` (`loop-test-2`) is a new call and answers
-normally. Set `call_max_turns` back to 60 and apply again.
+Say *"I need to book a whitening"*, enter the 8-digit code and `#` on the keypad, then
+say *"The first one"*, *"Yes, please"* and *"No, thank you"*. A trial call allows 10
+requests; this uses 6. **Without the code,** say *"I don't have it"* and then the
+full name and birth date: about 8.
 
-Parallel variant (the same call, 4 turns at once):
+**6. When you finish,** set `enable_twilio_voice = false`, apply, and remove the
+address from Twilio. The key appears in this service's request logs: do not
+share them.
+
+**Text messages:** set `twilio_public_base_url`, `twilio_practices` and
+`staff_phone_number`, and point Twilio to `<base>/twilio/sms`. This needs a public
+address, and has not been tried on GCP.
+
+**Without a public service:** `local_voice/compose.yml` runs the app on your
+computer behind an ngrok tunnel. It has not been tried on a real call.
+
+1. Create the settings, then add your Twilio token to `local_voice/.env.voice`
+   and `NGROK_AUTHTOKEN=<token>` to `local_voice/.env.tunnel`:
+
+   ```bash
+   gcloud run services describe $SERVICE --region=$REGION --format=json | python3 local_voice/make_env.py
+   ```
+
+2. Start the tunnel and copy its address to `PUBLIC_BASE_URL` in `.env.voice`:
+
+   ```bash
+   docker compose -f local_voice/compose.yml up -d edge tunnel
+   docker compose -f local_voice/compose.yml logs tunnel | grep -o 'url=https://.*'
+   ```
+
+3. Start the app, and stop everything with `down` when you finish:
+
+   ```bash
+   docker compose -f local_voice/compose.yml up -d --build app
+   docker compose -f local_voice/compose.yml down
+   ```
+
+### Test script for the phone
+
+Each call opens with the notices: AI, demo, transcribed, no real data. One scenario
+per call. Wake the service before each one.
+
+| Call | Say | Expected |
+| --- | --- | --- |
+| Question | *"What are your office hours?"* | The hours |
+| Emergency | *"My face is swelling and I can't breathe"* | It says that this is a demo and that the next step is the receptionist. Without `staff_phone_number`, it says that no one can answer and hangs up |
+| Booking with the code | Step 5 | A reservation number, a goodbye, and the call ends |
+| Booking without it | *"I don't have it"*, then the name and birth date | The same |
+| No time suits | *"None of those"* three times, then *"No"* | The front desk is offered, and the call ends |
+
+### Follow a call in the logs
+
+Every phone call has its own UUID from the first request that reaches the
+service (`call_uuid` in each log line, image v27 or later). This shows the last
+calls step by step:
 
 ```bash
-for i in 1 2 3 4; do
-  curl -s -X POST $BASE_URL/agents/turn -H "Content-Type: application/json" \
-    -d '{"practice_id":"demo-practice","caller_text":"are you still there?","call_id":"parallel-test-1"}' &
-done
-wait
+gcloud logging read 'resource.labels.service_name="healthcare-ai-front-desk-voice-dev" AND jsonPayload.call_uuid:*' --freshness=30m --limit=300 --order=asc --format=json | python3 local_voice/call_log.py
 ```
 
-Expected: exactly 3 normal answers and 1 `handoff`, in any order — as
-long as all 4 reach the same Cloud Run instance (call sessions are per
-instance; KNOWN_GAPS §11).
+To see one call only, replace `call_uuid:*` with `call_uuid="<uuid>"`. The logs
+hold counts, never the name, the date, the phone or what was said.
 
-### 4.10 Booking completion per call (INC-3)
+**The voice** is Twilio's (`twilio_voice`, charged per character by Twilio). If a call
+fails as soon as it speaks, the account may not allow that voice: set
+`twilio_voice = "Polly.Joanna-Neural"` (cheaper), or `""` for the account's own, in
+`terraform.tfvars` and apply. With `voice_speaker = "gemini_live"` Gemini reads each
+reply first, which adds a wait; then `voice ready` means that its voice was used.
 
-Run §4.4 with a new `call_id` (`booking-test-1`) and the reason
-`filling`, but give a wrong birth date on turn 3 (`January 1, 1990`), then
-the name and the right date again (the dialog allows one retry).
-
-Expected: every turn before the booking has `booking_outcome:
-"not_completed"` and `booking_path: "dialog"`; the last one
-`"completed"`. In the logs, the call writes exactly two
-`call_booking_milestone` lines, `attempted` then `completed`: it counts
-as one completed call, even though it needed two tries. Before relying on the alert, paste the
-completed/attempted query from `monitoring.tf` (with the service name and
-`6h` filled in) into Metrics Explorer → PromQL and check it returns a
-value.
-
-### 4.12 Concurrent booking retries write once (INC-1)
-
-The incident: retried PMS writes created duplicate appointments. Take one
-call up to the offer (the first three turns of §4.4, new `call_id`
-`concurrent-test-1`, a reason this patient has not booked yet, e.g.
-`whitening`), then send the final answer 4 times at once — what a client
-retrying on a timeout does:
+**How long each step took**, one row per turn, in seconds (add `24h` to see a whole day):
 
 ```bash
-for i in 1 2 3 4; do curl -s -X POST "$BASE_URL/agents/turn" -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","caller_text":"the first one","caller_phone_number":"+15550009999","call_id":"concurrent-test-1"}' & done; wait
+python3 local_voice/turn_times.py
 ```
 
-The dialog lives in memory per instance (KNOWN_GAPS §15): if a request
-lands on another instance it answers as a new call, which is not a
-failure of this test.
+`WAIT` is what the caller waits after Twilio sends the answer. Before that, Twilio
+also waits for 1 second of silence (2 for the name and birth date). `REQUEST` counts
+up to the 10 of a trial call; two at once mean that a reply took over 3.5 s.
 
-Expected — the only thing that matters is that **at most one
-confirmation number appears**:
+**Who the patient is and what for:**
 
-- one response with `"booking_outcome":"completed"` and a
-  `booking_confirmation_id`;
-- the others either `"completed"` with the **same** confirmation (the
-  winner finished first) or `"not_completed"` — "in progress", handed to
-  staff, no second write;
-- possibly `"not_completed"` because the ledger refused (BigQuery can
-  reject concurrent DML on one table): also safe, it fails closed.
+| Line | What it tells you |
+| --- | --- |
+| `keypad` | How many digits arrived, never which ones. It must be 8 |
+| `reason` | The kind of visit and who read it. `general` means that none was heard, or none was said |
+| `patient records found` | `1` is right. `0` means a wrong code or name, or that the record expired. `2` or more goes to staff |
+| `name understood`, `birth date answer`, `birth date understood` | Only without a code: what kind of answer arrived, never which |
 
-Two different confirmation numbers would be the incident. The ledger
-decisions, one line per request:
+| You see | Likely cause |
+| --- | --- |
+| `turn: ask_code`, and nothing after it | No key was pressed, the caller hung up, or the call reached the trial limit. Twilio sends no request for silence |
+| `Twilio heard` with few words or low confidence | The speech was cut or badly recognized. English only |
+| `keypad` with fewer than 8 digits | More than 10 seconds between two keys, or `#` too soon |
+| `turn: handoff_too_many_lookups` | This phone made more than 10 searches in 24 hours |
 
-```bash
-gcloud logging read 'jsonPayload.event="booking_ledger"' --limit=10 --freshness=15m --format="value(jsonPayload.outcome,jsonPayload.token_ref,jsonPayload.confirmation_id)"
-```
+## 5. Practice content
 
-Expected: exactly one `booked`, the rest `in_progress`, `duplicate` or
-`ledger_unavailable`, all with the same `token_ref`. A request that
-arrives after the winner closed the dialog is answered as a new turn of
-the call (no booking in progress), never as a second booking. A new call
-for the same patient and reason later answers `already_booked` with the
-first confirmation (`duplicate`).
-Last run on GCP: 2026-12-16 (v13, before ADR-038, as 4 identical
-one-turn bookings), passed. Not yet run in the dialog form above.
-
-### 4.13 The app does not ingest on GCP (ADR-035)
+The agent answers only from `approved/<practice_id>/v<N>.md` in the bucket.
+**Approving is publishing:** a job publishes the newest approved version every
+Monday at 06:00 (Los Angeles), or when you run it. Never edit a published
+version; create the next one.
 
 ```bash
-curl -s -X POST $BASE_URL/rag/ingest-approved -H "Content-Type: application/json" \
-  -d '{"practice_id":"demo-practice","version_id":"v1"}'
-```
-
-Expected on GCP: `409`, pointing at `gcloud run jobs execute`. Locally:
-`200` (reads the repository's `content/approved/`).
-
----
-
-## 5. Consent records
-
-Consent is never created by a call (that is the INC-5 mistake). How it
-is recorded depends on the backend.
-
-### 5.1 Local (in-memory gate)
-
-```bash
-curl -s -X POST $BASE_URL/consent/grant -H "Content-Type: application/json" \
-  -d '{"phone_number":"+15550002222","consent_type":"informational","granted_at":"2026-12-15T00:00:00Z"}'
-```
-
-Expected: `{"granted": true, ...}`. Lost when the app restarts.
-
-### 5.2 GCP (BigQuery `consent_registry`)
-
-On GCP, `/consent/grant` answers
-`backend_does_not_support_manual_grant` **by design**: an API that grants
-consent would defeat INC-5. Consent is a row in `consent_registry`,
-written outside the app — in production by the PMS or a web form. For
-testing, insert it with your own credentials through the BigQuery REST
-API:
-
-```bash
-curl -s -X POST "https://bigquery.googleapis.com/bigquery/v2/projects/$PROJECT_ID/queries" \
-  -H "Authorization: Bearer $(gcloud auth print-access-token)" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "query": "INSERT INTO `'"$DATASET"'.consent_registry` (phone_number, consent_type, granted_at, source) VALUES (@phone, @type, CURRENT_TIMESTAMP(), @source)",
-    "useLegacySql": false,
-    "parameterMode": "NAMED",
-    "queryParameters": [
-      {"name": "phone",  "parameterType": {"type": "STRING"}, "parameterValue": {"value": "+15550002222"}},
-      {"name": "type",   "parameterType": {"type": "STRING"}, "parameterValue": {"value": "informational"}},
-      {"name": "source", "parameterType": {"type": "STRING"}, "parameterValue": {"value": "manual_test"}}
-    ]
-  }'
-```
-
-Expected: `"jobComplete": true` and `"numDmlAffectedRows": "1"`. The
-phone number goes in a query parameter, never spliced into the SQL. Your
-identity needs write access to the dataset (project Owner/Editor does).
-
-Check it:
-
-```bash
-curl -s -X POST "https://bigquery.googleapis.com/bigquery/v2/projects/$PROJECT_ID/queries" \
-  -H "Authorization: Bearer $(gcloud auth print-access-token)" \
-  -H "Content-Type: application/json" \
-  -d '{"query": "SELECT phone_number, consent_type, granted_at, source FROM `'"$DATASET"'.consent_registry` WHERE source = \"manual_test\"", "useLegacySql": false}'
-```
-
-Remove the test rows when you are done:
-
-```bash
-curl -s -X POST "https://bigquery.googleapis.com/bigquery/v2/projects/$PROJECT_ID/queries" \
-  -H "Authorization: Bearer $(gcloud auth print-access-token)" \
-  -H "Content-Type: application/json" \
-  -d '{"query": "DELETE FROM `'"$DATASET"'.consent_registry` WHERE source = \"manual_test\"", "useLegacySql": false}'
-```
-
-The same INSERT with the `bq` CLI, if you prefer it:
-
-```bash
-bq query --use_legacy_sql=false "INSERT INTO \`$PROJECT_ID.$DATASET.consent_registry\` (phone_number, consent_type, granted_at, source) VALUES ('+15550002222', 'informational', CURRENT_TIMESTAMP(), 'manual_test')"
-```
-
-### 5.3 Patient records (BigQuery `patients`, ADR-038)
-
-A booking needs the caller to be a registered patient. The agent never
-registers anyone: a row is added by staff, and it holds no name or birth
-date — only a hash of them. Locally the in-memory registry already has the
-fictional demo patients (Ana Lopez, March 14, 1990, active; Ben Carter,
-July 2, 1985, inactive). On GCP, print the INSERT for the demo patient:
-
-```bash
-python -m scripts.patient_record --project-id $PROJECT_ID --practice-id demo-practice --patient-id pat-demo-ana > patient.sql
-```
-
-It asks for the name and the date of birth at the prompt (so they stay out
-of the shell history) and writes only the statement, with the hash, to
-`patient.sql`. Run it:
-
-```bash
-bq query --use_legacy_sql=false "$(cat patient.sql)"
-```
-
-Do not paste the statement inside double quotes by hand: the table name is
-quoted with backticks, which bash runs as a command and removes, and
-BigQuery then reports a missing table. Delete `patient.sql` afterwards.
-
-Check it (shows ids and status, no identity data):
-
-```bash
-bq query --use_legacy_sql=false "SELECT patient_id, practice_id, status, created_at FROM \`$PROJECT_ID.$DATASET.patients\`"
-```
-
-To make a patient ineligible (handed to staff), set `status = 'inactive'`.
-The table exists only after `terraform apply` (§3.3).
-
----
-
-## 6. Practice content: publish and roll back
-
-On GCP, `approved/` in the bucket is the source of truth for what callers
-hear. The ingest job (every Monday 06:00 America/Los_Angeles) ingests
-**and promotes** the newest approved version of each practice
-(ADR-034/035). Approving is publishing: review content as if it were
-already live.
-
-### 6.1 Publish a new version
-
-```bash
-# 1. Author uploads a draft
-gcloud storage cp content/approved/demo-practice/v2.md gs://$BUCKET/staging/demo-practice/v2.md
-
-# 2. Approver approves it (this is the publish decision)
-gcloud storage cp gs://$BUCKET/staging/demo-practice/v2.md gs://$BUCKET/approved/demo-practice/v2.md
-
-# 3. Optional — publish now instead of next Monday
+# 1. Upload a draft
+gcloud storage cp content/approved/demo-practice/v1.md gs://$BUCKET/staging/demo-practice/v1.md
+# 2. Approve it
+gcloud storage cp gs://$BUCKET/staging/demo-practice/v1.md gs://$BUCKET/approved/demo-practice/v1.md
+# 3. Publish it now
 gcloud run jobs execute $JOB --region=$REGION --wait
+# 4. Check it, with the tunnel open
+curl -s -X POST $BASE_URL/rag/query -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","query_text":"cancellation fee"}'
 ```
 
-To see what the job will pick up, with your own credentials:
+**Going back:** remove the bad version first, or the next Monday run publishes it
+again. Then activate the previous one:
 
 ```bash
-python3 -m scripts.ingest_demo_content --source gcs --bucket $BUCKET --dry-run
+gcloud storage rm gs://$BUCKET/approved/demo-practice/v2.md
+curl -s -X POST $BASE_URL/rag/promote -H "Content-Type: application/json" -d '{"practice_id":"demo-practice","version_id":"v1"}'
 ```
 
-Verify the answers now come from the new version:
+**Locally**, with the app running:
+`python3 -m scripts.ingest_demo_content --via-api http://localhost:8080`.
 
-```bash
-curl -s -X POST $BASE_URL/rag/query -H "Content-Type: application/json" \
-  -d '{"practice_id":"demo-practice","query_text":"cancellation fee"}'
-```
-
-Expected: `source_uri` values start with
-`gs://<bucket>/approved/demo-practice/v2.md`.
-
-### 6.2 Test the weekly trigger
+**The weekly schedule:**
 
 ```bash
 gcloud scheduler jobs describe $SCHEDULER --location=$REGION
 gcloud scheduler jobs run $SCHEDULER --location=$REGION
 ```
 
-Expected: `schedule: 0 6 * * 1`, `timeZone: America/Los_Angeles`; the
-forced run starts a job execution within a minute or two.
+Expected: `schedule: 0 6 * * 1` and `timeZone: America/Los_Angeles`. The second
+command starts the job in a minute or two.
 
-### 6.3 Roll back
+## 6. Patients
 
-Two steps, in this order — promoting by hand alone is undone by the next
-Monday run:
-
-```bash
-# 1. Take the bad version out of approved/
-gcloud storage rm gs://$BUCKET/approved/demo-practice/v2.md
-
-# 2. Activate the previous version (it is still in BigQuery)
-curl -s -X POST $BASE_URL/rag/promote -H "Content-Type: application/json" \
-  -d '{"practice_id":"demo-practice","version_id":"v1"}'
-```
-
----
-
-## 7. Logs that prove it works
+Only registered patients can book. The script asks for the name and birth date,
+and shows a random 8-digit `Patient code`: that is the ID that the patient enters
+on the phone. Use invented people only. Keep it on one line: `bq` with an empty
+`patient.sql` waits for the keyboard forever (`Ctrl+C` stops it):
 
 ```bash
-# Per-turn telemetry (INC-4): cost, tokens, latency, fallbacks, SMS delivery mode
-gcloud logging read 'jsonPayload.event="turn_telemetry"' --limit=5 --freshness=30m --format=json
-
-# Model fallbacks (INC-3) — expect none on a healthy deploy
-gcloud logging read 'jsonPayload.event="model_fallback"' --limit=5 --freshness=1h --format=json
-
-# Confirmation SMS dispatches — delivery is "simulated"
-gcloud logging read 'jsonPayload.event="sms_dispatched"' --limit=5 --freshness=1h --format=json
-
-# Ingest job decisions (ADR-035)
-gcloud logging read 'resource.type="cloud_run_job" AND jsonPayload.event:"ingest_job"' --limit=20 --freshness=1d --format=json
+python3 -m scripts.patient_record --project-id $PROJECT_ID --practice-id demo-practice > patient.sql && bq query --use_legacy_sql=false "$(cat patient.sql)" && rm patient.sql
 ```
 
-What healthy looks like:
+The agent cannot read this table. It calls functions of the `patient_lookup` dataset
+that find one patient (ADR-067). To check that no agent account is listed on it:
 
-| Signal | Healthy value |
+```bash
+bq show --format=prettyjson $PROJECT_ID:$PATIENTS | jq '.access'
+```
+
+In the test environment patients and bookings expire after 7 days
+(`test_data_ttl_days`), so register the demo patient again each week.
+
+Write the code in the practice's own system, next to the patient's name. The table
+keeps only a hash of the name and birth date, to find whoever calls without the
+code. If `bq` says 0 rows, nothing changed: that person already has a code (or, very
+rarely, the new one was taken).
+
+**A lost code** gets a new one, and the bookings stay. The script asks nothing:
+
+```bash
+python3 -m scripts.patient_record --project-id $PROJECT_ID --practice-id demo-practice --replace-code-of <PATIENT_ID> > patient.sql && bq query --use_legacy_sql=false "$(cat patient.sql)" && rm patient.sql
+```
+
+To see the records, which hold no name:
+
+```bash
+bq query --use_legacy_sql=false "SELECT patient_id, patient_code, practice_id, status, created_at FROM \`$PROJECT_ID.$PATIENTS.patients\`"
+```
+
+**The bookings of one patient**, with that `patient_id` (bookings made before
+ADR-063 do not have it):
+
+```bash
+PATIENT_ID=<PATIENT_ID>
+curl -s -X POST -H "Authorization: Bearer $(gcloud auth print-access-token)" -H "Content-Type: application/json" "https://firestore.googleapis.com/v1/projects/$PROJECT_ID/databases/$DATABASE/documents:runQuery" -d '{"structuredQuery":{"from":[{"collectionId":"booking_ledger"}],"where":{"fieldFilter":{"field":{"fieldPath":"patient_id"},"op":"EQUAL","value":{"stringValue":"'$PATIENT_ID'"}}}}}' | jq -r '.[].document.fields | select(.) | [.patient_id.stringValue, .status.stringValue, ((.response_payload.stringValue // "{}") | fromjson | .start_time, .confirmation_id)] | @tsv'
+```
+
+To send a patient to staff instead of booking, set `status = 'inactive'`. To check
+the expiration (604800000 ms = 7 days):
+
+```bash
+bq show --format=prettyjson $PROJECT_ID:$PATIENTS.patients | grep -A4 timePartitioning
+gcloud firestore fields ttls list --database=$DATABASE --collection-group=booking_ledger
+```
+
+## 7. SMS consent
+
+A call never creates consent. On GCP it is a row added outside the app. The
+message itself is simulated: nothing reaches the phone. To add a test row, and to
+remove it:
+
+```bash
+bq query --use_legacy_sql=false "INSERT INTO \`$PROJECT_ID.$DATASET.consent_registry\` (phone_number, consent_type, granted_at, source) VALUES ('+15550002222', 'informational', CURRENT_TIMESTAMP(), 'manual_test')"
+bq query --use_legacy_sql=false "DELETE FROM \`$PROJECT_ID.$DATASET.consent_registry\` WHERE source = 'manual_test'"
+```
+
+Locally, with the app running:
+
+```bash
+curl -s -X POST $BASE_URL/consent/grant -H "Content-Type: application/json" -d '{"phone_number":"+15550002222","consent_type":"informational","granted_at":"2026-12-15T00:00:00Z"}'
+```
+
+On GCP that address refuses on purpose: if the app could create consent, it could
+skip the check.
+
+## 8. Logs and alerts
+
+```bash
+gcloud logging read 'jsonPayload.event="turn_telemetry"' --freshness=30m --limit=10 --format="table(timestamp.date('%H:%M:%S'),jsonPayload.route,jsonPayload.booking_step,jsonPayload.latency_ms,jsonPayload.est_cost_usd,jsonPayload.model_fallbacks)"
+```
+
+| Event | What it means |
 | --- | --- |
-| `turn_telemetry.est_cost_usd` | > 0, with `unpriced_models` empty (prices set in `terraform.tfvars`) |
-| `turn_telemetry.model_fallbacks` | 0 |
-| `model_fallback` lines | none; `component=intent_router` means the intent agent fell back to rules (`intent_decided_by: "rules"` on the turn), `component=identity_extractor` means Cloud DLP failed and the rules read the name/birth date |
-| `ingest_job_finished` | `failed=0`; an idle week shows `already_live` skips |
-| `call_booking_milestone` lines | per call: `attempted`, then usually `completed`; many calls with `attempted` only is the INC-3 signal |
-| `call_budget_exceeded` lines | none in normal traffic; any line is a looping call (INC-4) |
-| `booking_ledger` lines | `booked`, `duplicate`, sometimes `in_progress`; any `complete_failed` or `stale_pending` is a stuck booking — §7.1 (INC-1) |
+| `turn_telemetry` | One line per turn: time per step, cost, route |
+| `model_fallback` | A model or tool failed and the backup was used. Expect none |
+| `call_booking_milestone` | A call `attempted` or `completed` a booking |
+| `call_budget_exceeded` | A looping call was handed to a person |
+| `booking_ledger` | `booked` and `duplicate` are normal; `complete_failed` and `stale_pending` need a person |
+| `ingest_job_finished` | The content job ended. Expect `failed=0` |
+| `sms_dispatched` | A text passed the consent check. Delivery is simulated |
+
+**Failures of models or tools.** Expect no lines:
 
 ```bash
-# Booking milestones per call in the last day (INC-3)
-gcloud logging read 'jsonPayload.event="call_booking_milestone"' --limit=50 --freshness=1d --format="value(jsonPayload.call_ref,jsonPayload.milestone,jsonPayload.booking_path)"
-
-# All the turns of one call (use a call_ref from the lines above)
-gcloud logging read 'jsonPayload.event="turn_telemetry" AND jsonPayload.call_ref="CALL_REF"' --limit=50 --freshness=1d --format="value(jsonPayload.call_turns,jsonPayload.route,jsonPayload.booking_outcome)"
-
-# Calls cut off by the per-call budget (INC-4)
-gcloud logging read 'jsonPayload.event="call_budget_exceeded"' --limit=10 --freshness=1d --format=json
+gcloud logging read 'jsonPayload.event="model_fallback"' --freshness=1h --limit=10 --format="value(timestamp,jsonPayload.component,jsonPayload.error_type)"
 ```
 
-**Alert check (optional).** Set `turns_per_5min_alert = 3` in
-`terraform.tfvars`, apply, send ~5 turns with §4.2, and an alert email
-should arrive within 5–10 minutes. Set it back to `200` and apply again.
-
-### 7.1 A booking stuck in `pending` (INC-1)
-
-**Why a person resolves it.** A ledger token stays `pending` if the app
-crashed, or BigQuery failed, between writing the appointment and marking
-the token `completed`. The app cannot tell whether the appointment exists,
-so it never writes again: every retry of that patient + reason is handed
-to staff. Re-claiming it automatically could write the second appointment
-that INC-1 was. The `booking_ledger_stuck` alert fires when it happens:
-
-- `outcome=complete_failed` — the appointment **was** written; its
-  `confirmation_id` is in the log line.
-- `outcome=stale_pending` — a retry found a token pending for more than
-  10 minutes (`booking_pending_stale_minutes`); whether it was written is
-  unknown.
-
-**1. Find the stuck rows** (pending for more than 10 minutes):
+**Where the time goes,** step by step:
 
 ```bash
-curl -s -X POST "https://bigquery.googleapis.com/bigquery/v2/projects/$PROJECT_ID/queries" -H "Authorization: Bearer $(gcloud auth print-access-token)" -H "Content-Type: application/json" -d '{"query": "SELECT idempotency_token, practice_id, created_at FROM `'"$DATASET"'.idempotency_ledger` WHERE status = \"pending\" AND created_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 10 MINUTE)", "useLegacySql": false}'
+gcloud logging read 'jsonPayload.event="turn_telemetry"' --freshness=30m --limit=10 --format=json | jq -c '.[].jsonPayload | {step: (.booking_step // .route), total: .latency_ms, timings: .timings_ms}'
 ```
 
-**2. Check the PMS** for that patient's appointment (in production, the
-practice's Open Dental; the alert's `confirmation_id` if it was
-`complete_failed`). On this demo deploy the PMS is the in-memory fake, so
-there is nothing to check: treat it as "does not exist".
+**Business results and alert thresholds:** [SUCCESS_METRICS.md](SUCCESS_METRICS.md).
 
-**3a. The appointment exists** → mark the token completed with it, so
-retries return that confirmation. Replace `TOKEN` and the confirmation
-fields:
+## 9. A stuck booking
 
-```bash
-curl -s -X POST "https://bigquery.googleapis.com/bigquery/v2/projects/$PROJECT_ID/queries" -H "Authorization: Bearer $(gcloud auth print-access-token)" -H "Content-Type: application/json" -d '{"query": "UPDATE `'"$DATASET"'.idempotency_ledger` SET status = \"completed\", completed_at = CURRENT_TIMESTAMP(), response_payload = @payload WHERE idempotency_token = @token AND status = \"pending\"", "useLegacySql": false, "parameterMode": "NAMED", "queryParameters": [{"name": "token", "parameterType": {"type": "STRING"}, "parameterValue": {"value": "TOKEN"}}, {"name": "payload", "parameterType": {"type": "STRING"}, "parameterValue": {"value": "{\"confirmation_id\": \"CONFIRMATION_ID\", \"practice_id\": \"PRACTICE_ID\", \"patient_name\": \"(caller, not yet identified)\", \"provider\": \"PROVIDER\", \"start_time\": \"START_TIME\", \"duration_minutes\": 30, \"idempotency_key\": \"TOKEN\", \"was_duplicate_request\": false}"}}]}'
-```
+If the app stops between writing an appointment and recording it, the token stays
+`pending`. The app never tries again, because that could book twice: staff get
+the call and an alert fires. A person resolves it.
 
-**3b. The appointment does not exist** → mark the token failed; the
-patient's next retry books normally:
+Bookings are kept in Firestore, in the `booking_ledger` collection. The script
+uses your own `gcloud` session and changes only a booking that is still `pending`.
 
-```bash
-curl -s -X POST "https://bigquery.googleapis.com/bigquery/v2/projects/$PROJECT_ID/queries" -H "Authorization: Bearer $(gcloud auth print-access-token)" -H "Content-Type: application/json" -d '{"query": "UPDATE `'"$DATASET"'.idempotency_ledger` SET status = \"failed\" WHERE idempotency_token = @token AND status = \"pending\"", "useLegacySql": false, "parameterMode": "NAMED", "queryParameters": [{"name": "token", "parameterType": {"type": "STRING"}, "parameterValue": {"value": "TOKEN"}}]}'
-```
+1. Find it. Each line has the token and the `patient_id`:
 
-Expected for either: `"numDmlAffectedRows": "1"`. `AND status = "pending"`
-makes both safe to re-run. **Never delete the row** — it is the record
-that the token was used.
+   ```bash
+   python3 -m scripts.stuck_booking --project-id $PROJECT_ID --database $DATABASE list
+   ```
 
----
+2. Look for the appointment in the practice's system. This demo has no real one:
+   treat it as not booked.
+3. **Not booked:** mark it failed, and the next try books normally.
 
-## 8. Troubleshooting
+   ```bash
+   python3 -m scripts.stuck_booking --project-id $PROJECT_ID --database $DATABASE failed "<TOKEN>"
+   ```
 
-| Symptom | Cause | Fix |
+4. **Booked:** mark it completed, so a retry returns that confirmation.
+
+   ```bash
+   python3 -m scripts.stuck_booking --project-id $PROJECT_ID --database $DATABASE completed "<TOKEN>" --confirmation-id "<ID>" --provider "<PROVIDER>" --start-time "<START_TIME>"
+   ```
+
+Never delete the document: it proves the token was used.
+
+## 10. Automatic deploys
+
+`.github/workflows/ci.yml` runs the tests, the Launch Gate and the Terraform
+checks. After CI passes on `main`, `deploy.yml` builds the image and deploys it to
+the main service and the job, with no stored key. Terraform is always applied by a
+person, **before** pushing code that needs it.
+
+1. In `terraform.tfvars`, then `plan` and `apply`:
+
+   ```hcl
+   enable_cd         = true
+   github_repository = "<owner>/<repo>"
+   ```
+
+2. In GitHub, **Settings → Environments**, create `main` and add:
+
+   | Name | Kind | Value |
+   | --- | --- | --- |
+   | `GCP_PROJECT_ID` | Secret | Your project id |
+   | `WIF_PROVIDER` | Secret | Output `cd_workload_identity_provider` |
+   | `DEPLOY_SERVICE_ACCOUNT` | Secret | Output `cd_deployer_service_account` |
+   | `GCP_REGION` | Variable | `us-central1` |
+   | `CLOUD_RUN_SERVICE` | Variable | Output `cloud_run_service_name` |
+   | `INGEST_JOB` | Variable | Output `ingest_job_name` |
+
+   Read each output with `terraform -chdir=$ENV_DIR output -raw <name>`.
+
+3. Push to `main`, or run `deploy` from the Actions tab. Protect `main` with a rule
+   that requires both CI jobs: without it, a failed check does not block a merge.
+
+## 11. Troubleshooting
+
+| What you see | Why | What to do |
 | --- | --- | --- |
-| `apply`: `404 Cannot find metric(s)` on an alert policy | Log-based metrics take minutes to propagate | Wait ~10 min, `plan` + `apply` again |
-| `apply` fails right after enabling an API | API enablement propagation | Wait a few minutes, re-run |
-| `validate`: `An argument named "..." is not expected here` | Argument from a newer `google` provider than the pinned `~> 5.40` | Use the 5.x schema; do not bump the provider casually |
-| `/consent/grant` → `backend_does_not_support_manual_grant` | GCP consent is BigQuery-backed, by design | Insert the row (§5.2) |
-| `sms_sent: true` but no text arrives | Delivery is simulated (`sms_delivery: "simulated"`) | Expected; real SMS is out of the MVP (KNOWN_GAPS §14) |
-| Repeat booking returns the old confirmation | Idempotency: same patient + reason within 30 days | Expected (INC-1); use a new number or reason |
-| `/rag/ingest-approved` → `409` on GCP | Ingestion runs as the job, not the app | `gcloud run jobs execute $JOB --region=$REGION --wait` |
-| New content not live after approval | The job runs on Mondays | Run the job now (§6.1) |
-| `/healthz` → 404 on Cloud Run | Paths ending in `z` are reserved | Use `/health` and `/ready` |
-| Gemini 404 | Model retired, or a regional endpoint | Check the pins in `cloud_run.tf`; Gemini uses `global` |
-| DLP rejects your local ADC | No quota project on user credentials | `gcloud auth application-default set-quota-project $PROJECT_ID` |
-| Booking turns slower than 1.5 s | Guard + intent agent (two Gemini calls per turn), DLP on the identification turns, ledger DML on the final turn | Known (PRD Quality Bar shortfall, KNOWN_GAPS §15); the final turn pays the DML |
-| A registered patient is "not found" | The name/date said differs from the record (nickname, middle name, mishearing), the row is for another `practice_id`, or the row is missing | Check `patients` (§5.3); `booking_step` shows `not_found_retry` / `handoff_not_found`; matching is exact by design |
+| Terraform: `404 Cannot find metric(s)` | New metrics take minutes to appear | Wait 10 minutes, `plan` and `apply` |
+| A new image does not change after `apply` | Terraform ignores image changes | Use `gcloud run services update` |
+| "Let me get you a human" for every question | No published content | Run the content job |
+| Gemini answers 404 | The model was retired, or a regional address was used | Check the versions in `cloud_run.tf`; Gemini uses `global` |
+| Cloud DLP rejects your login | No quota project | `gcloud auth application-default set-quota-project $PROJECT_ID` |
+| `/healthz` answers 404 | Cloud Run reserves paths that end in `z` | Use `/health` |
+| A patient is not found | The name or date differs, or the record expired | Register them again |
+| Trivy finds a library that is not in `requirements.txt` | Another package carries a copy inside. `pip` did, with an old `setuptools` (CVE-2025-47273) | Find it with `--format json --list-all-pkgs`, then update or remove the package that carries it. `requires` in `pyproject.toml` does not reach the image |
+| The build says that the hashes do not match | The file is not the one that was checked, or `requirements.txt` was edited by hand | Do not skip the check. Generate the list again ([section 2](#2-release-a-version)) |
+| The same reservation number is returned | Same patient and reason: never booked twice | Use another reason |
+| No text message arrives | Delivery is simulated | Expected |
+| Twilio gets 403 | No signature (trial account), wrong address, or the key is off | Check steps 2 and 4 of [the call](#4-real-phone-call); look for `signature refused` in the logs |
+| Twilio "cannot reach the URL" | The instance was asleep | Wake it (step 5) |
+| The call drops after a few answers | Trial limit of 10 requests, or of time | See `REQUEST` in `turn_times.py`; say everything in one sentence |
+| `apply`: the state is locked | Another run is active, or one was interrupted | Make sure nothing else is running, then `terraform -chdir=$ENV_DIR force-unlock <id>` |
+| The voice service has the key off after `apply` | The line is missing in `terraform.tfvars` | Add it, then a **new** `plan` and `apply` |
+| `call_max_turns` or another setting has no effect | The old plan was applied | Run `plan` again before `apply` |

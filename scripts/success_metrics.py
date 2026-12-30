@@ -1,18 +1,21 @@
 """
-Success metrics vs. the production baseline (PRD "Success Metrics"), computed
-from the app's own logs. Definitions and limits: docs/SUCCESS_METRICS.md.
+Success metrics vs. the production baseline (PRD "Success Metrics"),
+computed from the app's own logs. Definitions and limits:
+docs/SUCCESS_METRICS.md.
 
-Input: the JSON that `gcloud logging read --format=json` writes (a list of
-log entries, fields under jsonPayload), or local JSON log lines (one object
-per line, fields at the top level). Only `turn_telemetry` and
+Input: the JSON that `gcloud logging read --format=json` writes (a list
+of log entries, fields under jsonPayload), or local JSON log lines (one
+object per line, fields at the top level). Only `turn_telemetry` and
 `call_booking_milestone` entries are used; everything else is ignored.
 
-    gcloud logging read 'jsonPayload.event="turn_telemetry" OR jsonPayload.event="call_booking_milestone"' \
+    gcloud logging read \\
+        'jsonPayload.event=("turn_telemetry"
+          OR "call_booking_milestone")' \\
         --freshness=7d --format=json > logs.json
     python -m scripts.success_metrics logs.json
 
-Reads no phone numbers or caller text: calls are grouped by `call_ref`, the
-hashed call reference the app already logs.
+Reads no phone numbers or caller text: calls are grouped by `call_ref`,
+the hashed call reference the app already logs.
 """
 
 from __future__ import annotations
@@ -50,6 +53,8 @@ class _Call:
 
 @dataclass
 class SuccessMetrics:
+    """Business metrics computed from turn telemetry."""
+
     calls: int
     turns: int
     containment: float | None
@@ -88,6 +93,7 @@ def _ratio(numerator: float, denominator: float) -> float | None:
 
 
 def compute(entries: list[dict]) -> SuccessMetrics:
+    """Compute the metrics from exported log entries."""
     calls: dict[str, _Call] = {}
     latencies: list[float] = []
     turns = 0
@@ -156,14 +162,27 @@ def _fmt(value: float | None, kind: str) -> str:
 
 
 def render(m: SuccessMetrics) -> str:
+    """Format the metrics as text."""
     rows = [
         ("Containment (proxy)", m.containment, "pct", BASELINE["containment"], "higher"),
-        ("Booking completion (per call)", m.booking_completion, "pct", BASELINE["booking_completion"], "higher"),
+        (
+            "Booking completion (per call)",
+            m.booking_completion,
+            "pct",
+            BASELINE["booking_completion"],
+            "higher",
+        ),
         ("Emergency share of calls", m.emergency_share, "pct", BASELINE["emergency_share"], None),
         ("Latency p50", m.latency_p50_ms, "ms", QUALITY_BAR["latency_p50_ms"], "lower"),
         ("Latency p95", m.latency_p95_ms, "ms", QUALITY_BAR["latency_p95_ms"], "lower"),
         ("Cost per call", m.cost_per_call_usd, "usd", BASELINE["cost_per_call_usd"], "lower"),
-        ("Cost per booked call", m.cost_per_booked_call_usd, "usd", BASELINE["cost_per_booked_call_usd"], "lower"),
+        (
+            "Cost per booked call",
+            m.cost_per_booked_call_usd,
+            "usd",
+            BASELINE["cost_per_booked_call_usd"],
+            "lower",
+        ),
     ]
     lines = [
         f"Calls: {m.calls} · turns: {m.turns} · calls that tried to book: {m.booking_calls}",
@@ -179,20 +198,31 @@ def render(m: SuccessMetrics) -> str:
             status = "MISSES"
         lines.append(f"{name:<32}{_fmt(value, kind):>16}{_fmt(target, kind):>16}  {status}")
     lines.append("")
-    lines.append("Latency targets are the Quality Bar (< 800 / < 1,500 ms); the rest are the reference production baseline.")
+    lines.append(
+        "Latency targets are the Quality Bar (< 800 / < 1,500 ms); the rest are "
+        "the reference production baseline."
+    )
     if m.unpriced_turns:
         lines.append(
-            f"WARNING: {m.unpriced_turns} turns used models with no configured price — cost is UNDER-reported."
+            f"WARNING: {m.unpriced_turns} turns used models with no configured "
+            f"price — cost is UNDER-reported."
         )
     if m.calls and m.calls < 30:
         lines.append(f"Note: {m.calls} calls is too few for these ratios to mean much.")
-    lines.append("Not measurable here: answer rate, wrong-booking rate (see docs/SUCCESS_METRICS.md).")
+    lines.append(
+        "Not measurable here: answer rate, wrong-booking rate (see docs/SUCCESS_METRICS.md)."
+    )
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("logs", type=Path, help="gcloud logging read --format=json output, or JSON lines")
+    """Read the exported logs and print the metrics."""
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "logs", type=Path, help="gcloud logging read --format=json output, or JSON lines"
+    )
     args = parser.parse_args(argv)
     print(render(compute(load_entries(args.logs))))
     return 0

@@ -49,11 +49,13 @@
     (new session, new per-call budget). <span id="callInfo"></span>
   </p>
   <p class="note">
-    <b>Booking demo</b> (practice <code>demo-practice</code>, run locally): ask for an appointment, then identify
-    as the fictional patient <b>Ana Lopez</b>, born <b>March 14, 1990</b>, and pick one of the offered times — or
-    ask for others ("anything Thursday afternoon?"), or ask a question in the middle ("what are your hours?").
-    <i>Ben Carter, July 2, 1985</i> is an inactive record (handed to staff). Any other name is not a patient. On
-    GCP the registry is the BigQuery <code>patients</code> table, seeded with
+    <b>Booking demo</b> (practice <code>demo-practice</code>, run locally): ask for an appointment, say the reason for the visit, type
+    the patient code <b>40718263</b> (a fictional patient; on the voice channel, digits typed when the agent asks for the
+    code stand for the phone's keypad), pick one of the offered times and say <b>yes</b> to confirm; the agent then says
+    the reservation number, asks if you need anything else, and ends the call when you say <b>no</b>. Without the code, say
+    <b>I don't have it</b> and then <b>Ana Lopez, March 14, 1990</b>. The agent asks only for what is missing. You can ask for others ("anything Thursday
+    afternoon?"), or ask a question in the middle ("what are your hours?"). <b>59302817</b> is an inactive record (handed
+    to staff). Any other code is not a patient, and the agent asks for the name. On GCP the registry is the BigQuery <code>patients</code> table, filled with
     <code>scripts/patient_record.py</code>.
   </p>
   <p class="note">
@@ -63,6 +65,7 @@
 <script>
 let turnCount = 0;
 let callId = null;
+let asksCode = false;
 
 function showCall() {
   document.getElementById('callInfo').textContent = callId ? `Current call: ${callId}.` : 'No call yet.';
@@ -71,6 +74,7 @@ showCall();
 
 document.getElementById('newCallBtn').addEventListener('click', () => {
   callId = null;
+  asksCode = false;
   turnCount = 0;
   document.getElementById('transcript').innerHTML = '';
   showCall();
@@ -92,6 +96,7 @@ function addTurn(callerText, result) {
     metaParts.push(result.sms_delivery === 'simulated' ? 'SMS simulated (not delivered)' : 'SMS sent');
   }
   if (result.booking_confirmation_id) metaParts.push(`confirmation ${result.booking_confirmation_id}`);
+  if (result.end_call) metaParts.push('Call ended');
 
   const callerDiv = document.createElement('div');
   callerDiv.className = 'caller';
@@ -120,6 +125,7 @@ document.getElementById('turnForm').addEventListener('submit', async (e) => {
   const practiceId = document.getElementById('practiceId').value.trim();
   const phoneNumber = document.getElementById('phoneNumber').value.trim();
   const channel = document.getElementById('smsChannel').checked ? 'sms' : 'voice';
+  const keys = channel === 'voice' && asksCode && /^\d{1,20}$/.test(callerText);
 
   // Button disabled while waiting: a real Gemini call takes 1-2 s and a
   // double click would send the turn twice.
@@ -132,7 +138,8 @@ document.getElementById('turnForm').addEventListener('submit', async (e) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         practice_id: practiceId,
-        caller_text: callerText,
+        caller_text: keys ? '' : callerText,
+        keypad_digits: keys ? callerText : null,
         caller_phone_number: phoneNumber || null,
         channel: channel,
         is_first_turn: turnCount === 0,
@@ -148,9 +155,15 @@ document.getElementById('turnForm').addEventListener('submit', async (e) => {
     }
     const result = await response.json();
     callId = result.call_id;
-    showCall();
-    addTurn(callerText, result);
+    asksCode = result.asks_patient_code || result.asks_identity;
+    addTurn(keys ? `(keypad) ${callerText.length} digits` : callerText, result);
     turnCount += 1;
+    if (result.end_call) {
+      // The agent hung up: the next message is a new call.
+      callId = null;
+      turnCount = 0;
+    }
+    showCall();
     document.getElementById('callerText').value = '';
   } catch (err) {
     addError(callerText, `Network error: ${err.message}`, null);

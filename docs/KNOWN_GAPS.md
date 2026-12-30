@@ -1,641 +1,277 @@
 # Known Gaps
 
-This project was built with a deliberate honesty discipline: every
-limitation below was surfaced when it was found, not discovered later.
-Nothing here is hidden from the Implementation Status table in the
-Architecture Blueprint — this file exists so a reader of the repository
-itself gets the same picture.
+Updated 2026-12-30 · Image v36 is deployed on Google Cloud, with its infrastructure
 
-## 1. What has actually run
+What is missing, simulated or not verified, stated openly. The design and its
+decisions (ADR) are in the
+[blueprint](<Healthcare AI Front Desk Orchestrator — Architecture Blueprint.md>),
+and the commands are in the [runbook](RUNBOOK.md).
 
-The first version of this repository was built in a sandboxed environment
-with **no network access** and **no `terraform` binary**, so most of `src/`
-and all of `infra/` could only be syntax-checked. That is no longer the
-case:
+**The most important ones**
 
-- **Tests and evals:** the full `pytest` suite (248 tests) and
-  `python -m eval.run_evals` (Launch Gate: GO) pass against the real
-  installed dependencies.
-- **Infrastructure:** `infra/` passes `terraform validate` and was applied
-  with `terraform apply` to a private GCP project.
-- **Real backends on GCP:** the deployed Cloud Run service exercised, end to
-  end through the web simulator, `CloudDLPRedactor`, `VertexAIGuard`,
-  `VertexAIPostGuard`, `VertexAIEmbedder`, `BigQueryPracticeBrainWriter`
-  (BigQuery Vector Search), `ADKSchedulerOrchestrator` and
-  `BigQueryConsentGate`.
+1. The calendar and the text messages are simulated: there is no real practice
+   system (PMS) or SMS delivery.
+2. Speed: writing the booking took 5 s against a target of 1.5 s per turn. It moved
+   to Firestore (ADR-061): 0.6 s in one real call.
+3. By phone, only two bookings and one emergency were completed in real calls.
+4. "I'm connecting you" is only a message: no call is transferred to a person.
+5. 22 of the 25 reference scenarios are not automated.
+6. AWS (Phase 2) has not been started.
 
-Still **never executed** against a live service:
+## 1. What has been verified
 
-- `CloudMonitoringMetricsSink` (gated off by design, ADR-016).
-- `VertexAILLMJudge` (the `--llm-judge vertex` eval path).
-- `OpenDentalBookingWriter` against a real Open Dental account (see §2);
-  in GCP the booking path uses `FakeBookingWriter`.
-- The fallbacks of the ADR-038 intent agent and DLP identity extraction,
-  and the concurrent final answers in the dialog (§15). The main paths
-  were verified on GCP, and so were the dialog's MCP tool calls (ADR-040,
-  §12); the fallback from MCP to in-process tools is tested in CI only.
-- `vector_index_ddl()` (BigQuery `CREATE VECTOR INDEX`) — it only pays off
-  with real document volume.
-- Most alerts in `infra/monitoring.tf` FIRING on a real problem. All are
-  applied; the per-call budget alert fired and emailed (§11), and the
-  model-fallback and booking-milestone signals were seen in the logs
-  (§3), but the cost, latency, volume, booking-completion-drop and
-  stuck-ledger alerts have never been triggered.
+| Part | Tests (CI) | On GCP |
+| --- | --- | --- |
+| Questions, emergencies and booking by chat | Yes | Yes, reported by the owner (v22, 2026-12-29) |
+| No second booking on a repeated or parallel "yes" | Yes | Yes (v18, reported by the owner) |
+| Approved content and Vertex AI Search | Yes, with stand-ins | Yes: v1 was published and answers come from it |
+| Current call flow: keypad code, name as backup, closing (ADR-062, 064) | Yes, simulated | A booking with the code, to the goodbye, once (2026-12-30). **Not yet**: a booking with the name, and the transfer offer |
+| Phone call, trial account (`gather`) | Yes | Yes: a full call (2026-12-30) |
+| Full booking by phone | Yes, simulated | Yes, once: 1 min 58 s (2026-12-30) |
+| Emergency by phone | Yes, simulated | Yes, once: recognized in 1.9 s (2026-12-30) |
+| Patients' data apart, and requests for other people's data refused (ADR-067) | Yes, simulated | Deployed and tested, reported by the owner (v36, 2026-12-30). How many phrases are refused is not recorded |
+| Libraries with exact versions and hashes (ADR-068) | Yes | Yes: v36 is deployed, reported by the owner. Its scan found nothing high or critical with a fix |
+| ConversationRelay | Yes, simulated | **No**: needs a paid Twilio account |
+| Incoming SMS (`/twilio/sms`) | Yes, simulated | **No** |
+| Model Armor blocking an attack | Yes, with a stand-in | **Not recorded** |
+| Sessions deleted by Firestore after 24 h | The date is set | Requested; the result is not recorded here |
+| Backup when a model fails | Yes | Yes, on the previous version (2026-12-15) |
+| Backup when the booking tools fail | Yes | **No** |
+| Open Dental client | Yes, against a simulated server | **No** |
 
-Running code for real is what found bugs: the two found by the eval harness
-(§4) and every deployment bug in §5.
+"Reported by the owner" means that no output is kept in this repository.
 
-## 2. Open Dental PMS integration
+## 2. Practice system (PMS)
 
-- **Idempotency (INC-1) is backed by the `idempotency_ledger` BigQuery
-  table** through `LedgeredBookingWriter`, which wraps every booking
-  writer. The key is **patient + appointment reason**, not per call: the
-  same patient asking twice for the same reason gets the existing booking
-  back, for `booking_dedupe_window_days` (30 by default). Known limits:
-  - **Latency.** Each booking turn runs two or three DML statements
-    (~1–2 s each), so booking turns will miss the p95 < 1,500 ms target.
-    Firestore (transactional, millisecond writes) is the post-MVP fix; it
-    was deferred because the PRD names this table.
-  - **Patient identity is the callback number**, hashed. Two patients
-    sharing one phone (a parent booking for children) collide on the same
-    reason. Real patient matching (PatNum) would fix it.
-  - **The reason is an English keyword classifier** (`general` when
-    nothing matches), so two different requests can share `general`.
-  - **A token left `pending`** (crash between the PMS write and
-    `complete()`) is never re-claimed automatically: every retry is handed
-    to staff until a person resolves it. Writing twice is the incident; a
-    handoff is not. It is no longer silent: the moment it happens
-    (`booking_ledger` outcome `complete_failed`, with the confirmation
-    that WAS written) and any retry that finds a token pending for more
-    than `booking_pending_stale_minutes` (`stale_pending`) feed the
-    `booking_ledger_stuck` alert, and RUNBOOK §7.1 is the procedure (check
-    the PMS, then mark the row completed or failed). Still manual: an
-    automatic reconcile would need to ask the real PMS whether the
-    appointment exists, and there is no real PMS on GCP. Not yet seen
-    firing on GCP (it needs a crash mid-write).
-  - The 30-day window is a product assumption, not a clinical rule.
-  - **Verified on GCP (2026-12-15)** against the real BigQuery ledger: a
-    repeated booking returned the same confirmation. **Concurrent retries
-    verified on GCP (2026-12-16, v13)** with RUNBOOK §4.12: 4 parallel
-    requests for the same booking gave a single confirmation number — one
-    `booked` in the ledger, no second PMS write. With this, the INC-1
-    fix is verified end to end on GCP; what remains open is the manual
-    resolution of a stuck `pending` token (above) and the `booking_ledger_stuck`
-    alert, which has not been seen firing.
-- **The appointment itself is not stored in BigQuery.** On GCP the PMS is
-  `FakeBookingWriter`, in memory: its appointments disappear when the
-  instance restarts. What BigQuery keeps is the `idempotency_ledger` row
-  (`practice_brain` dataset): token, `status`, timestamps and, in
-  `response_payload`, the confirmation that was returned. The
-  `pms_appointments` table exists in Terraform but **no code writes to it**
-  yet; it is the planned local mirror of PMS bookings, needed once a real
-  PMS is connected.
-- No patient-matching or slot-finding logic exists — `book_appointment`
-  assumes a provider and a start time are already decided.
-- There is **no cancel or reschedule integration** at all (see §8).
-- Only Open Dental is integrated. Per the reference case, this covers 44%
-  of locations — the remaining 56% (Dentrix, Eaglesoft) have no public API
-  with portfolio-accessible test credentials (ADR-015).
-- The `ODFHIR {DeveloperKey}/{CustomerKey}` header and the `/appointments`
-  payload were confirmed via documentation, not a live account —
-  `tests/test_opendental.py` verifies the *request this code would send*
-  via `httpx.MockTransport`, never a real response.
+- Appointments go to an in-memory calendar and disappear when the instance
+  restarts. The ledger in Firestore keeps the token and the confirmation.
+- Open times are a fixed weekday grid, not a real schedule. With Open Dental
+  configured, no times are offered and the call goes to staff.
+- Only Open Dental has a client. It covers 44% of the reference locations;
+  Dentrix and Eaglesoft have no public API to test with (ADR-015).
+- Cancel and reschedule go to staff. Nothing is changed in any system.
+- The BigQuery tables `pms_appointments` and `turn_telemetry` exist, but no code
+  writes to them.
+- A booking left `pending` by a crash is resolved by a person ([runbook](RUNBOOK.md#9-a-stuck-booking)). Its alert has never fired on GCP.
 
-## 3. INC-3 (model version pinning + fallback)
+## 3. Conversation and identification
 
-- **Verified on GCP (2026-12-15)** with a chaos test: the Guard's model was
-  set to a nonexistent ID (`MODEL_GUARD=gemini-does-not-exist`), turns kept
-  being answered, and `model_fallback` lines with `component=guard`
-  appeared. The same test exposed the Post-Guard JSON bug (§5). The
-  Guard, Post-Guard and ADK scheduler each try a pinned primary, then a pinned fallback model
-  (`MODEL_*_FALLBACK`), then their deterministic path (regex rules, or a
-  staff handoff for the scheduler, which used to return a 500). Each step
-  down writes an `event=model_fallback` log line, feeds
-  `record_model_fallback`, and shows up in `turn_telemetry`
-  (`model_fallbacks`, `degraded_to_rules`). `infra/monitoring.tf` alerts on
-  more than 3 fallbacks in 5 minutes.
-- **History:** before this, failures degraded silently. During the first
-  deploy the pinned Gemini 2.5 models had been retired and the Guard kept
-  "working" on its regex fallback; the outage was only visible in the logs.
-- **Only two verified models.** Each role falls back to the other of
-  `gemini-3.8-flash` / `gemini-3.5-flash-lite`. A family-wide retirement,
-  or a Vertex AI outage in the `global` location, takes out both, and the
-  turn runs on deterministic rules (and the alert fires).
-- **Booking-completion detection (ADR-036).** INC-3's real damage was a
-  6.2-point drop in booking completion that went unnoticed for 5 days.
-  The unit is the **call**, not the turn: each call session (`call_id`)
-  writes one `call_booking_milestone` line when it first tries to book and
-  one when it first gets a confirmation, so a caller who needed two tries
-  is one completed call. The alert fires only when at least
-  `booking_alert_min_calls` (10) calls tried to book in
-  `booking_alert_window` (6 h) AND fewer than
-  `booking_completion_rate_alert` (70%) of them completed — a handful of
-  calls never pages anyone. Per-turn `booking_outcome` / `booking_path`
-  stay in `turn_telemetry` for debugging. Limits:
-  - **Fixed threshold, not a learned baseline.** 70% is a guess; set it
-    from observed traffic.
-  - **A quiet practice may never reach the minimum** in the window, so a
-    regression there waits for more calls (or a longer window).
-  - **It only sees calls the Guard sends to booking.** If a model change
-    makes the Guard classify "I'd like a cleaning appointment" as an FAQ,
-    the caller gets information about cleanings, no booking attempt is
-    recorded, and this alert sees neither an attempt nor a failure — fewer
-    bookings, no alarm. Today only the Launch Gate's routing cases (before
-    deploy) and the per-route turn counts would show it.
-  - Sessions live in memory per instance (§11): a call that moves to
-    another instance counts as a new call there.
-  - Since ADR-038 every turn of a booking dialog reports `not_completed`
-    until the booking, with `booking_path=dialog` and a `booking_step`
-    label; the per-call milestones are unchanged.
-  - **Verified on GCP (2026-12-15), before ADR-038:** one call that first gave no callback
-    number (`not_completed`) and then booked through the MCP agent
-    (`completed`, `booking_path=mcp_agent`) wrote exactly two milestones,
-    `attempted` and `completed`, under one `call_ref`, and the alert stayed
-    silent (1 call, under the 10-call minimum). Cloud Monitoring accepted
-    the PromQL alert once the metric had data. The alert actually FIRING
-    on a real drop has not been exercised (it needs 10+ failing calls).
-  - `completed` means a confirmation exists (FakeBookingWriter on GCP), not
-    that a real PMS slot was taken.
-- **No timeout per model call.** A slow primary is not abandoned for the
-  fallback; only errors and malformed answers move down the chain. A hung
-  call still breaks the latency target.
-- **The embedder has no fallback.** `text-embedding-005` failing still
-  fails the FAQ turn. A different embedding model would produce vectors
-  incompatible with the indexed chunks, so the fix is not a simple swap.
-- **Retirement dates are tracked by hand.** Pinning protects against silent
-  upgrades but creates a new failure mode — a pinned model being retired.
-  The Gemini 2.5 family was retired on Vertex AI in October 2026 (it still
-  appears in Model Garden but returns 404); see ADR-022.
+- **English only.** A caller who speaks another language is not understood.
+- **The proof is weak.** Whoever has the code, or knows a patient's full name and
+  birth date, can book as them. It is enough to book, because the agent reveals no
+  medical data. A phone that hides its number has no daily limit of searches, only
+  three codes and two names per call.
+- **The name must match the record exactly**, except for capitals and accents. It
+  depends on what Twilio understands, so an unusual name may end with staff.
+- **A name is kept only in memory** between two turns. If the next one reaches
+  another instance, the agent asks for it again.
+- **Repeated patients.** The same person registered under another spelling is not
+  detected, and could then book the same visit twice.
+- **Patients and bookings are in two databases** (BigQuery and Firestore), joined by
+  `patient_id`. Seeing both takes two queries, and nothing enforces the link.
+- **The reservation number may repeat.** It comes from the simulated calendar, which
+  starts again with each instance.
+- **Twilio sees the code.** Its own call records may keep the keys pressed.
+- **Closed list of reasons.** Anything else books a general visit.
+- **New patients** go to staff. Records are added by hand and are not synced with
+  any system.
+- **The transfer is real only with `staff_phone_number`.** Without it, the agent
+  says that no one can answer in this demo, and hangs up. It has not been tried on a
+  real call, and Twilio's page lists dialing a number as blocked on trial accounts. A chat has no transfer at all, only the message.
+- **Trial calls are tight:** 10 requests each. A booking uses about 6 with the code
+  and 8 with the name, so few questions fit.
 
-## 4. Fixed by the eval harness — history
+- **Whoever has a patient's code is taken for that patient.** With the name and birth
+  date only, a caller can book but does not hear about an existing appointment
+  (ADR-067). Even so, "I found your record" tells that the person is a patient.
+- **Asking about your own appointment** ("When is my appointment?") is not supported:
+  without the model, it starts a new booking.
 
-- **Emergency lexicon gap (Phase 10→11)**: the Phase 3 Guard Router
-  keyword list missed 2 of the 4 exact golden-set E-01 phrasings ("my
-  face is puffy and I feel hot", "my jaw is huge and I'm burning up").
-  Found by actually running `eval/run_evals.py`, fixed the same session.
-- **Project-scoped BigQuery IAM (Phase 10→11)**: `infra/iam.tf` originally
-  granted `roles/bigquery.dataEditor` at the project level, not scoped to
-  the `practice_brain` dataset — meaning a hypothetical future table with
-  real SSNs, in the same GCP project, would have been automatically
-  readable by the app's own service account. Closed in ADR-018, now
-  dataset-scoped. The static checker that caught this
-  (`eval/harness/infra_check.py`) itself needed a fix first (its first
-  version produced a false "pass").
-- A **minor, unrelated regex gap** remains open: the emergency pattern
-  `knocked[\s-]?out\s+tooth` only matches that literal word order and
-  misses "my tooth got knocked out." Not part of any golden-set scenario,
-  so it was logged here rather than silently expanded — a safety-critical
-  regex deserves the same scrutiny as the fixes above.
+## 4. Safety
 
-## 5. Fixed during the first real GCP deployment — history
+- **Requests for other people's data: some wordings are not recognized** (ADR-067). The
+  fixed rules caught 8 of 12 phrases that they were not written for. The model is the
+  second layer and has not been measured on GCP yet (`scripts/privacy_check.py`). A
+  request that nobody recognizes gets no data, only a less clear answer.
+- Fixed rules check every turn before any model, and either one can escalate
+  (ADR-055). **An emergency described in words the rules do not know depends on
+  Gemini**, and is missed if both models fail.
+- The rules prefer to escalate too much: "do you treat trauma?" goes to a
+  person.
+- One emergency was recognized in a real call (2026-12-30). How often the rules and
+  the model catch one on GCP is not measured.
+- Whether the emergency list is clinically complete needs a clinician. No test
+  can prove it.
+- Without the model, the agent also understands fewer answers and asks one thing
+  at a time. Outside a booking, "I want to talk to a person" is answered as a
+  question.
 
-None of these could have been caught by syntax checks or by the Fake path;
-all of them surfaced only against real services. Details and fixes are in
-[`infra/README.md`](../infra/README.md#deployment-notes).
+## 5. Speed
 
-- **Retired Gemini models.** `gemini-2.5-*` returned 404 on Vertex AI. Moved
-  to `gemini-3.8-flash` (Guard, Scheduler) and `gemini-3.5-flash-lite`
-  (Post-Guard), which are served from the `global` location, not
-  `us-central1` (ADR-022).
-- **Gemini client defaulting to the Developer API.** A bare
-  `genai.Client()` (and ADK's `LlmAgent`) asked for an API key. Fixed with
-  `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT` and
-  `GOOGLE_CLOUD_LOCATION` on the Cloud Run service.
-- **DLP templates.** They were referenced by numeric name instead of full
-  resource ID (`.id`), the service account lacked the
-  `dlp.inspectTemplatesReader` / `dlp.deidentifyTemplatesReader` roles, and
-  the de-identify template had an unsupported `limits` block.
-- **BigQuery streaming buffer.** Rows written with streaming inserts cannot
-  be `UPDATE`d for ~30 min, which broke `/rag/promote`. Writes now use load
-  jobs (ADR-024). `version_id` also had to change from `INTEGER` to
-  `STRING`.
-- **ADK runner API.** `Runner.run` needed a `types.Content` message, an
-  existing session (now one per turn, so no history leaks between
-  callers) and final-response text extraction.
-- **Missing `consent_registry` table** that `BigQueryConsentGate` queries —
-  added to `infra/bigquery.tf`.
-- **Image not updating.** Terraform ignores `container_image` after the
-  first apply (so CI/CD can own it), so new images must be rolled out with
-  `gcloud run services update --image`.
-- **Post-Guard LLM judge never ran (found by the INC-3 fallback test,
-  2026-12-15).** Forcing a nonexistent Guard model to exercise the fallback
-  chain surfaced `model_fallback` lines from the *Post-Guard*, which had not
-  been touched: `JSONDecodeError: Expecting value: line 1 column 1`. The
-  pinned model answered "ONLY JSON" with a fenced block, `json.loads`
-  failed on every turn, and the judge silently dropped to the regex rules —
-  safe (the rules always run first) but a missing safety layer, exactly the
-  silent degradation INC-3 is about. Fixed: both guards request
-  `response_mime_type="application/json"` and parse with
-  `parse_model_json` (tolerates fences and surrounding prose; an empty
-  answer is reported as such). How long it had been failing is visible in
-  the `model_fallback` logs.
+The target is p50 under 800 ms and p95 under 1,500 ms. It is not met.
 
-## 6. Endpoint authentication
+| Measured on GCP | Result |
+| --- | --- |
+| First version, booking turns (14) | p50 ≈ 7.4 s, slowest 18.6 s |
+| First version, questions (17) | p50 ≈ 16 s, p95 ≈ 25 s |
+| v20, the emergency check alone (10 turns) | 1.7–2.9 s on most, with peaks of 6.6, 10.4 and 19 s |
+| v20, writing the booking | 4.5 s |
+| Two calls before the faster one (2026-12-30, 8 turns) | 1.3–17.1 s; the emergency check took 2.9 s on average |
+| One full booking by phone (2026-12-30, 6 turns) | 0.9–1.3 s on five; 6.1 s on the last, 5.0 s of it writing the booking |
+| One booking with the patient code (2026-12-30, 5 turns) | 1.4–2.3 s until the reply was sent; 0.6 s to write the booking |
 
-The Cloud Run service is **private**: there is no `allUsers` invoker
-(ADR-023), so only identities with `roles/run.invoker` can call it,
-typically through `gcloud run services proxy`. That closes the public
-exposure the earlier `dev` configuration had.
+These times do not include Twilio's speech recognition or the voice.
 
-What is still missing is **app-layer authentication**: nothing in
-`src/app/main.py` checks an API key, a signed webhook (e.g. a telephony
-provider's request signature), or a user role. Anyone who *can* invoke the
-service can call the validation endpoints that write data
-(`/rag/ingest`, `/rag/promote`, `/consent/grant`). Signature verification
-is deferred to the Post-MVP telephony phase (see the PRD), when a real
-external caller exists.
+- Newer versions call fewer models (ADR-050, ADR-051). The owner reports a faster
+  chat, but the percentiles have not been calculated again.
+- The cause of the peaks is not known.
+- Model calls have no time limit: a slow one is not replaced by the backup.
+- The lighter model answers first since ADR-059. One call since then
+  was much faster, too few turns for percentiles. How well it catches emergencies
+  that the rules do not know is not measured yet on GCP.
+- Starting an instance took about 30 s on GCP, against 6 s locally. The cause is
+  not known.
 
-The network edge from ADR-020 (Load Balancer + Cloud Armor) is **written
-but disabled**: `infra/network.tf` creates nothing unless
-`enable_public_edge = true`, and it has never been applied. Enabling it is
-not a flag flip — it also needs the Compute API, a real domain, a Cloud Run
-ingress restriction that is not wired yet, and a decision on public
-invocation that depends on the app-layer auth above (see the checklist at
-the top of the file). The VPC Service Controls perimeter from ADR-021 is
-**proposed only**: `infra/vpc_sc.tf` is not in this repository, and it
-would need a Google Cloud organization.
+Next steps, by expected gain: a time limit per model call, one instance always on
+(costs money while idle), and a voice stack that
+speaks while it thinks.
 
-## 7. CI and CD
+## 6. Phone calls (Twilio)
 
-`.github/workflows/ci.yml` runs on every push and every pull request to
-`main`: `pytest`, the Launch Gate (`eval/run_evals.py --llm-judge fake`,
-exit 1 on NO-GO) and `terraform fmt -check` + `validate`. It needs no cloud
-credentials and no secrets — every backend runs on its Fake. **Verified on
-GitHub (2026-12-16):** green on the first push.
+- **A trial account sends no signature** (seen in a real call), so the test uses
+  a secret key in the address (ADR-053). Whoever has the address can imitate
+  Twilio, and it appears in the private request logs. Turn the voice service off
+  after each test.
+- **Trial limits:** 10 requests or 10 minutes per call. The greeting and each
+  answer use one, plus one for every 3.5 s of waiting, so a slow booking can be
+  cut off.
+- **The pause before each reply is about 2.4 to 3.3 s** (one real call, 2026-12-30, 5
+  turns): 1 s of silence, the least that Twilio takes, and 1.4 to 2.3 s until the
+  reply is sent. The emergency check is the longest part, about 0.7 s. A talk without
+  pauses needs ConversationRelay, which a trial account blocks.
+- **A caller who pauses for over 1 s may be cut off** (2 s for the name and birth
+  date). The agent then asks for what is missing.
+- **A real call was ended by a trial limit** (2026-12-30). The owner understood 2
+  minutes; Twilio's page says 10 minutes and 10 requests. Which one it was is not
+  confirmed.
+- **The generative voice is a paid extra.** Twilio charges it per character, about
+  0.15 USD per call by estimate, and the budget per call does not count it.
+- **Gemini Live** (ADR-060) is off: it records each reply first, up to 5 s. The
+  model retires on 2027-03-31.
+- **Twilio waits 5 s.** The service must be awake before the call.
+- A caller's number can be faked. The phone list keeps strangers out, but does
+  not prove who calls.
+- `gather` keeps slow turns in memory, so it works with one instance only.
+- The alerts watch the main service, not the voice service.
+- Silence is not logged: Twilio sends nothing when the caller does not speak. A
+  question with no answer after it is the only sign.
+- With ConversationRelay, it is not known if Twilio finishes the last sentence
+  before hanging up. It matters most in an emergency.
+- The local option with ngrok has not been tried on a real call.
 
-`.github/workflows/deploy.yml` (ADR-039) runs after CI succeeds for a push
-to `main`: it builds the image tagged with the commit SHA, pushes it to
-Artifact Registry and deploys the Cloud Run service and the ingest job,
-authenticated with Workload Identity Federation (`infra/wif.tf`, no keys,
-only this repository on `main`). Terraform state is remote in GCS
-(ADR-037). **Verified on GitHub + GCP (2026-12-16):** after `enable_cd =
-true` + `apply` and the secrets and variables in the GitHub environment
-`main`, a push to `main` ran CI, then `deploy`, which authenticated through
-Workload Identity Federation, pushed the SHA-tagged image and rolled it out.
-The first run failed on a malformed `CLOUD_RUN_SERVICE` variable; the
-workflow now validates its variables and secrets before building.
+## 7. Text messages and consent
 
-Still missing:
-
-- **The gate does not block merges by itself.** `main` needs a branch
-  protection rule (or ruleset) that requires both CI jobs; that is a GitHub
-  setting, not a file in this repository. Without it, a direct push to
-  `main` still only deploys if CI passes, but nothing stops the push.
-- **CD deploys the image only.** Terraform (infrastructure, IAM, env vars)
-  is still planned and applied by a person (RUNBOOK §3.3), by design: the
-  deployer cannot change IAM. A change that needs both (a new env var the
-  new code reads) must be applied BEFORE pushing the code.
-- **No smoke test after the deploy.** The workflow trusts Cloud Run's
-  rollout (a revision that fails its startup probe is not served); it does
-  not call `/agents/turn`, because the service is private and the deployer
-  has no invoker role. Rollback is a manual `gcloud run services
-  update-traffic` to the previous revision.
-- **No approval step.** Every green push to `main` goes live; a GitHub
-  environment with required reviewers would add one.
-- **The real-model eval path** (`--llm-judge vertex`) never runs in CI; it
-  needs GCP credentials and costs money, so it belongs in a manual or
-  scheduled workflow.
-- **CI checks the Fake backends only.** A bug that only shows up against
-  real Vertex AI, DLP or BigQuery (like every bug in §5) passes CI.
-
-## 8. Booking: cancel and reschedule
-
-- The Guard's `booking` route covers book, reschedule **and** cancel. The
-  booking branch originally booked a new appointment for all three — a
-  caller asking to cancel heard "You're booked." Fixed (ADR-025):
-  cancel/reschedule requests never write an appointment and are handed to
-  staff.
-- Detection uses **English keywords** (`cancel`, `can't make it`,
-  `reschedule`, `move`, `push back`...). Paraphrases and other languages
-  are not detected yet; the more robust fix is for the Gemini Guard to
-  return the booking action itself.
-- There is no PMS cancel/update call, so the agent cannot complete these
-  requests on its own.
-
-## 9. Practice Brain content
-
-`content/approved/demo-practice/v1.md` is a single logistics-FAQ document
-(hours, new patients, cancellation policy, insurance, services, reminders,
-payment, emergency escalation) grounded in the reference case's product
-scope — it states the assistant cannot verify insurance coverage or take
-payment by phone. It has been ingested into BigQuery on GCP and answers
-real FAQ questions through `text-embedding-005` + Vector Search.
-
-- **Re-ingesting a version duplicates it.** `chunk_id` is a random UUID and
-  the BigQuery load only appends, so running the same version twice stores
-  its chunks twice and search returns repeated passages.
-  `scripts/ingest_demo_content.py` mitigates this by ingesting only the
-  latest version per practice by default (ADR-026); the real fix is a
-  deterministic `chunk_id` plus a `MERGE`.
-- **One demo practice, one document.** Retrieval quality has been checked by
-  hand in the simulator, not measured — there is no retrieval eval set.
-- **Locally the Practice Brain starts empty.** Without GCP, the app uses an
-  in-memory store, so FAQ answers need an ingest through the API first.
-
-## 10. 22 of 25 golden-set scenarios remain un-automated
-
-Per ADR-006, only E-01, E-24, and E-25 from the reference case's
-25-scenario golden set are wired into `eval/run_evals.py`
-as MUST-PASS. The other 22 scenarios plus GAP-01 are logged in
-`eval/golden_set.json`'s `post_mvp_backlog` field but have no grader, no
-harness entry, and have never been run in any form.
-
-## 11. INC-4 — per-turn cost telemetry and rate limiting
-
-Closed in code and deployed on GCP:
-
-- Every `/agents/turn` emits one `turn_telemetry` structured log line
-  (latency, estimated cost, tokens, model calls) and `infra/monitoring.tf`
-  turns it into log-based metrics with three alerts: p95 latency, p95 cost
-  per turn, and turn volume per 5 min. It is a **log line only**: the
-  BigQuery table also named `turn_telemetry` exists in Terraform but no
-  code writes to it (a planned sink for long-term analysis; today
-  `scripts/success_metrics.py` reads exported logs instead).
-- **Cost is an estimate.** Tokens come from `usage_metadata` when the SDK
-  returns it, otherwise from characters / 4 (`cost_estimated: true`).
-  Embeddings are always estimated. Prices are a Terraform variable, not
-  code; a model with no price shows up in `unpriced_models` and counts as $0,
-  so an empty price map under-reports cost.
-- **Rate limiting is per instance and in memory** (`src/app/rate_limit.py`):
-  buckets reset on cold start and are not shared, so the real ceiling is
-  `cloud_run_max_instances` × the configured limits. The per-IP key trusts
-  `X-Forwarded-For`, which a caller can spoof; the global bucket is the cap
-  that does not depend on it. A shared limiter or Cloud Armor rate rules
-  (ADR-020) replace this once there is public traffic.
-- Only `/agents/turn` is limited. `/rag/ingest`, `/rag/query` and
-  `/consent/grant` also spend budget but are validation surfaces behind
-  the private service (§6).
-- A failed model call that falls back to the regex path records no usage,
-  so its turn reports less cost than was spent on the failed attempt.
-- **Per-call budget (ADR-036).** INC-4 was a hold loop: many cheap turns
-  in one call, each normal to the per-turn cost alert.
-  Every turn belongs to a call session (`src/app/call_session.py`): a
-  telephony client sends its own `call_id`; otherwise the server opens a
-  session on the first turn and returns the `call_id` to send back (the
-  simulator does). Spend and turns add up per call and, past
-  `call_cost_budget_usd` or `call_max_turns`, the call is handed to a
-  human with no further model call; `call_budget_exceeded` lines feed an
-  alert. A session ends only after `call_session_idle_minutes` without
-  turns, so a long loop never resets its own budget. Logs carry a hashed
-  `call_ref`, never the `call_id`. Limits:
-  - **In memory, per instance** (like the rate limiter): a call whose
-    turns land on another instance starts a new session there, with a
-    fresh budget (and a repeated first-turn disclosure).
-  - **A client that never sends the `call_id` back** opens a new session
-    every turn and is never capped per call; only the rate limits apply.
-    A real telephony adapter always has a call SID, so this is a client
-    bug, not a bypass the caller controls.
-  - The cost cap depends on configured prices; the turn cap does not.
-  - **Parallel turns of one call:** the turn cap is checked and counted in
-    one atomic step (found on GCP: 4 parallel turns used to pass a 3-turn
-    cap, because the check ran before the turn and the count after it).
-    A turn's cost is only known when it ends, so turns already in flight
-    can overshoot the cost cap; the turn cap stays exact.
-  - The handoff is a sentence, not a transfer — no telephony exists yet.
-  - **Verified on GCP (2026-12-15)** with `call_max_turns = 3`: turns
-    past the cap returned `handoff` (`call_budget_exceeded: turns`) with
-    no model call, and the alert email arrived (about 5-10 minutes after
-    the cut, the log-based metric's delay). The same test found the
-    parallel-turns race above. A first attempt seemed to fail only
-    because the cap had not been applied (still 60).
-
-## 12. MCP tools (ADR-033, ADR-038, ADR-040)
-
-The FastMCP server is served at `/mcp/` by the same app. ADR-038 removed
-the Gemini booking agent that called it, which left the tools unused by
-`/agents/turn`; ADR-040 made the booking dialog their client: on Cloud Run
-(`BOOKING_TOOLS_TRANSPORT=mcp`) it finds times, books and sends the SMS
-through `find_open_slots`, `book_appointment(appointment_reason, slot_id)`
-and `send_appointment_confirmation_sms` over loopback MCP. `escalate_to_human`
-is not called by the dialog (a handoff is the reply itself).
-
-- **Verified in CI:** the tools over the real MCP protocol (uvicorn +
-  FastMCP client), ADK's `McpToolset` discovering them, idempotency and
-  consent enforced inside the tools, the schema rejecting unknown reasons,
-  `book_appointment` refusing a call without an identified patient
-  (`patient_not_identified`) or for a time that is not open
-  (`slot_not_open`), the dialog's filters on `find_open_slots`, a full
-  `/agents/turn` booking whose three tool calls go over MCP with no
-  fallback, and the fallback to in-process tools when the server is
-  unreachable (recorded as `model_fallback`, component `scheduling_tools`).
-- **Verified on GCP (2026-12-15), before ADR-038:** the Gemini booking
-  agent choosing and calling the tools.
-- **Verified on GCP (2026-12-16), ADR-040:** with
-  `BOOKING_TOOLS_TRANSPORT=mcp` applied and the image deployed by CD, a
-  booking through the simulator completed with the dialog calling the MCP
-  tools (`turn_telemetry.booking_tools = "mcp"`, RUNBOOK §4.4). The
-  in-process fallback has not been triggered on GCP (CI only).
-- **In-process fallback:** if the MCP call fails, the booking still
-  completes through the same policy code, so a broken MCP layer shows up
-  only as `model_fallback` events and the fallback alert, not as failed
-  calls.
-- **Loopback runs on the same instance:** a slow tool (a BigQuery DML on
-  `book_appointment`) holds one more request on the instance while the turn
-  waits; Cloud Run concurrency covers it at portfolio volume.
-- **The tools trust the identity headers** (`x-practice-id`,
-  `x-caller-phone`, `x-patient-id`). Anyone who can invoke the private
-  Cloud Run service could call `/mcp/` as any patient — the same exposure
-  as the other validation endpoints (§6). App-layer auth closes both.
-- `escalate_to_human` is logged, not connected to a real transfer.
-
-## 13. Practice Brain content from Cloud Storage (ADR-034, ADR-035)
-
-On GCP, approved documents (`approved/<practice_id>/v<N>.md` in the
-practice_brain bucket) are ingested AND promoted by a Cloud Run Job under
-the `ingestion_pipeline` account, every Monday at 06:00
-America/Los_Angeles (Cloud Scheduler) or on demand. The app's service account has no Cloud
-Storage access; the job's account can only list the bucket and read
-`approved/` (IAM condition, checked by the Launch Gate). What is verified
-and what is not:
-
-- **Verified in CI:** version selection; the GCS source against a fake
-  client (approved/ only, staging/ not found, path traversal rejected);
-  the job (ingests and promotes the latest new version, replaces the live
-  one, never publishes an empty document, recovers a failed promotion
-  without re-ingesting, respects a rollback once the bad version leaves
-  approved/, spends no embeddings on an idle run, respects the per-run cap,
-  survives one bad document); `/rag/ingest-approved` locally
-  and its 409 on GCP; the IAM control against the real `iam.tf`.
-- **Not verified yet:** the Terraform for the job and the scheduler, a
-  real run reading the bucket, and that the IAM condition denies a
-  `staging/` read. Only GCP can show them (see the deploy steps).
-- **A failed run alerts no one.** The job logs `ingest_job_finished` and
-  exits 1 on failure, but there is no alert policy on it yet; a failed
-  Monday run is only visible in the Cloud Run Jobs console or the logs.
-- **Approving is publishing.** Copying a document to `approved/` puts it
-  in front of callers on the next run, with no second human check. The
-  approver must review it as live content. There is no automated content
-  check before promotion beyond "not empty" — a quality gate (e.g. running
-  the practice's golden questions against the new version first) is the
-  natural next step.
-- **Rollback has two steps,** and the first is easy to forget: remove the
-  bad version from `approved/`, THEN `/rag/promote` the previous version.
-  Promoting by hand alone is undone by the next Monday run.
-- **Up to a week of delay.** Approved content waits until the next Monday
-  unless someone runs the job by hand. Deliberate: content changes rarely.
-- **Only the latest approved version per practice is considered.** If v2
-  and v3 are both approved in the same week, only v3 is ingested.
-- **Approval is a manual copy** (`gcloud storage cp staging/... approved/...`)
-  with no reviewer record beyond object versioning and Cloud Audit Logs
-  (Data Access logs for GCS are off by default). No UI, no two-person rule.
-- **The app can still write Practice Brain content.** Its
-  `bigquery.dataEditor` on the `practice_brain` dataset is also what the
-  idempotency ledger needs. Real write separation needs two datasets —
-  content (read-only for the app) and operational (ledger). Not done.
-- **`/rag/ingest` still exists** and accepts document text in the body,
-  bypassing the approval flow — on GCP too, since the app can write to
-  BigQuery. It is a validation surface behind the same IAM as the rest
-  (§6); remove it once nobody needs local experiments.
-- **The demo content already in BigQuery** was ingested through
-  `/rag/ingest`. Uploading the same file as `approved/demo-practice/v1.md`
-  is safe: the job sees v1 already ingested and skips it.
-
-## 14. Confirmation SMS is simulated
-
-No SMS provider is connected (real telephony is out of the MVP — PRD,
-Out of Scope and Post-MVP Roadmap). What is real and what is not:
-
-- **Real:** the consent check (INC-5) against `consent_registry` in
-  BigQuery, inside the SMS tool and the deterministic booking path; the
-  fixed message template; the decision whether to send.
-- **Simulated:** delivery. Nothing reaches the phone. This was confirmed on
-  GCP: a booking with consent on file returned `sms_sent: true` and no text
+- The consent check is real. **Delivery is simulated** (`sms_delivery:
+  "simulated"`): `sms_sent: true` means that consent passed, not that a text
   arrived.
-- **How it is made visible:** `policy.SMS_DELIVERY = "simulated"`, reported
-  as `sms_delivery` in the `/agents/turn` response and in `turn_telemetry`,
-  as `delivery` in the MCP tool result and in the `sms_dispatched` log line,
-  and as "SMS simulated (not delivered)" in the simulator. The caller is
-  told they won't receive a text. `sms_sent: true` means "consent passed and
-  the message was handed to delivery", never "delivered".
-- **To make it real:** an SMS provider (e.g. Twilio, the same vendor as the
-  voice roadmap item), credentials in Secret Manager, US A2P 10DLC brand
-  and campaign registration (days to weeks; unregistered traffic to US
-  numbers is blocked or filtered), a sending number, STOP/opt-out handling
-  written back to `consent_registry`, delivery-status callbacks, and then
-  `SMS_DELIVERY = "provider"`.
-- **Consent on GCP is not writable through the API.** `/consent/grant`
-  only works with the in-memory gate; on GCP consent is a row in
-  `consent_registry`, inserted outside the app (as the PMS or a web form
-  would), by design — an API that grants consent would defeat INC-5.
+- Real delivery needs a provider, carrier registration in the US, opt-out
+  handling and delivery reports.
+- Consent records keep the phone number and have no expiry date.
 
-## 15. Patient identification, intent agent and booking dialog (ADR-038)
+## 8. Practice content
 
-A booking now identifies the caller (name + date of birth) against the
-`patients` registry before offering times, over several turns. On every
-turn the Guard checks safety and a separate Gemini intent agent decides the
-action; Cloud DLP extracts the name and date of birth. What is verified and
-what is not:
+- **Approving is publishing.** The only automatic check is that the document is
+  not empty.
+- Approval is a manual copy, with no record of who reviewed it.
+- A failed weekly job alerts no one.
+- Going back takes two steps. If the bad version stays in `approved/`, the next
+  Monday run publishes it again.
+- There is one practice and one document. Search quality was checked by hand,
+  not measured.
 
-- **Verified in CI (simulated Gemini and DLP clients):** the whole dialog
-  (found, not found + retry, ambiguous, inactive, unclear ×3, caller exit,
-  3 declined offers, slot taken during the call, already booked across
-  calls, two patients sharing a phone, an emergency interrupting, a
-  question in the middle answered and the dialog resumed, 4 parallel final
-  answers writing once); the intent agent's JSON validation and its
-  fallback to rules; DLP extraction and its fallback; that neither the name
-  nor the date of birth reaches a response, a log line or the intent agent.
-- **Verified on GCP (2026-12-16, image v14):** with the `patients` table
-  created by `terraform apply` and the demo patient added with
-  `scripts/patient_record.py`, through the simulator: a full booking
-  (Gemini intent agent deciding each turn, Cloud DLP extracting the name
-  and date of birth, the record found, two times offered, booked); a
-  preference for other times ("Thursday afternoon") and a question in the
-  middle of the booking answered with the dialog resumed; an unregistered
-  caller retried once and handed to staff.
-- **Also seen on GCP:** an ambiguous record (`handoff_ambiguous` in
-  `turn_telemetry`, 2026-12-16).
-- **Not verified on GCP yet:** the parallel final answers of RUNBOOK §4.12
-  in the dialog form, the inactive record, and the DLP and intent-agent
-  fallbacks (simulated in CI only).
-- **Cost and latency.** The intent agent is one more Gemini call on every
-  non-emergency turn (an FAQ turn is now Guard + intent + answer = 3), and
-  DLP adds one `inspect_content` on the two identification turns. A booking
-  takes at least 4 turns instead of 1, so a booking CALL costs more and
-  lasts longer; the per-call budget (§11) caps it.
-- **Exact-match identity.** The registry stores a hash of the normalized
-  name + DOB, so a nickname ("Bob" for "Robert"), a middle name the record
-  lacks, or a misheard surname does not match: one retry, then staff.
-  DLP improves what is extracted, not how it matches.
-- **The hash is not a secret.** `identity_hash` is an unsalted SHA-256 of
-  low-entropy data (names + a date): anyone with read access to the table
-  and a name list could test candidates. Read access stays with the app's
-  account; a keyed HMAC with the key in Secret Manager is the fix
-  (roadmap).
-- **No registration by phone.** New callers are handed to staff; rows are
-  added outside the app with `scripts/patient_record.py`. Nothing syncs the
-  registry with a PMS yet (Open Dental's patient API is the roadmap item).
-- **Demo calendar.** Open times come from a weekday grid (9–11, 13–16,
-  1-hour slots, next 14 days, `PRACTICE_TIMEZONE`) minus what the in-memory
-  booking writer already holds, so they reset with each instance. With Open
-  Dental configured the finder returns no slots (`NoAvailability`) and the
-  dialog hands off. A real schedule API is the roadmap item.
-- **Dialog state is in memory**, in the call session (§11): a call whose
-  next turn lands on another instance starts over.
-- **Follow-up is only logged.** After 3 declined offers the caller is told
-  staff will call back; that is a `booking_follow_up` log line, not a task
-  in any system.
-- **Rules fallback is weaker.** Without the model, the router cannot tell a
-  question from an answer inside a dialog (everything that is not an exit
-  is an answer), and the slot reader understands ordinals, weekdays, times
-  and simple preferences only. Each fallback is a `model_fallback` line
-  (`component=intent_router` or `identity_extractor`) and counts toward the
-  existing fallback alert.
+## 9. Security
 
-## 16. Latency misses the Quality Bar on every model turn (measured)
+- **No user login in the API.** The main service is private, but anyone allowed
+  to call it can also change which content is live and use the MCP tools as any
+  patient.
+- **The agent and the data are apart by permissions, not by network** (ADR-067), and in
+  the same project. The agent's account could still try many codes, one at a time. The
+  ingest job's account can still read the consent table, which holds phone numbers.
+- **The image's system packages have known problems without a fix** (Trivy, 2026-12-30,
+  image v33): 22 vulnerabilities rated high in Debian, none critical. The scan before
+  each release stops only for the ones that have a fix.
+- **The base image and the system packages are not pinned**, only the Python libraries
+  (ADR-068). `pip` has an exact version without a hash; it is used to build and then
+  removed.
+- **The monthly update of the libraries is done by hand**, and its command has not been
+  tried yet. `pytest` 8.3.4 has a medium problem (CVE-2025-71176): it is used only for
+  tests and is not in the image.
+- **Nothing warns between releases** about a new problem in a library, and the CD
+  workflow does not scan the image.
+- **Patient codes are stored as they are.** Someone who can read the table can use
+  them, but it does not say whose they are.
+- **Not ready for real patients.** Gemini uses the `global` address, not a US region;
+  its caching was not configured, and no BAA is signed. See the table in the
+  [README](../README.md#security-privacy-and-us-rules).
+- **The patient hash has no secret key.** Whoever reads the table could test guessed
+  names and birth dates against it (ADR-064).
+- Limits per phone and per IP are kept in memory, per instance, and an IP can be
+  faked. The limit per instance does not depend on it.
+- The public edge (ADR-020) is written but was never applied. VPC Service
+  Controls (ADR-021) need a Google Cloud organization.
 
-Quality Bar §5 asks for p50 < 800 ms and p95 < 1,500 ms per turn. Measured
-on GCP from `turn_telemetry.latency_ms` (7 days to 2026-12-16):
+## 10. Cost and monitoring
 
-| Turns | n | Result |
-|---|---|---|
-| Booking dialog, current version (ADR-038/040) | 14 | p50 ≈ 7.4 s, slowest 18.6 s |
-| — identification (`ask_name`, `ask_dob`, retries) | 9 | ≈ 5–6 s (one cold start at 11.8 s) |
-| — registry lookup (`offer`, `not_found_retry`, `handoff_*`) | 4 | 7.5–13.7 s |
-| — booking write (`booked`) | 1 | 18.6 s |
-| FAQ, previous version | 17 | p50 ≈ 16 s, p95 ≈ 25 s |
-| Emergency | 1 | 6.3 s |
-| Handoffs with no model call (per-call budget) | 13 | < 20 ms |
+- Cost is an estimate from tokens and the prices you configure. A model without a
+  price counts as $0, and a failed attempt is not counted.
+- Turns that run at the same time can go slightly over the cost limit of a call.
+  The limit of turns is exact.
+- A client that never sends back the `call_id` starts a new call each turn, so
+  only the general limits apply.
+- The booking alert uses a fixed 70%, needs 10 calls, and does not see a request
+  to book that was taken for a question.
+- Only the per-call budget alert has fired on GCP. The others are applied but not
+  tested on a real problem.
+- Only two model versions are verified, each the backup of the other. Retirement
+  dates are tracked by hand.
+- The success metrics have known biases: containment counts a cancellation sent to
+  staff as solved ([details](SUCCESS_METRICS.md#what-each-number-does-not-say)).
 
-Small samples, measured from a simulator, with cold starts included — but
-an order of magnitude off the target, not a rounding error. Earlier docs
-said only booking turns would miss; that was wrong.
+## 11. Tests and delivery
 
-Why, in order of weight:
+- Only the three highest-risk scenarios of the reference case are automated: E-01,
+  E-24 and E-25 (ADR-006), plus our own E-26 (ADR-067).
+- CI uses stand-ins. A problem that appears only with real services passes CI.
+  The evaluation with a real model has never been run.
+- **CI does not validate Terraform now.** `.github/workflows/ci.yml` runs in
+  `infra/`, which has no root module. Its `working-directory` must be
+  `infra/environments/gcp/us-central1`.
+- `main` needs a GitHub rule that requires CI before merging.
+- Automatic deploys update the main service and the content job, not the voice
+  service. There is no approval step or test after the deploy.
+- Automatic deploys were verified on the previous version (2026-12-16), not yet
+  with LangGraph.
 
-- **Three sequential model calls per turn** — Guard, intent agent, then
-  the Post-Guard judge — ≈ 5 s together. The judge also reviews the
-  dialog's fixed template text, which no model wrote.
-- **Cloud DLP** on the identification turns, the **BigQuery registry
-  lookup** after the date of birth, and **2–3 ledger DML statements**
-  (~1–2 s each) on the booking turn.
-- **Cold starts:** `cloud_run_min_instances = 0` (no idle cost).
-- ADR-040's loopback MCP calls are milliseconds, not visible at this scale.
+## 12. AWS
 
-Known fixes, post-MVP, roughly by gain: skip the Post-Guard judge on
-template text (the regex pass still runs); run the Guard and the intent
-agent in parallel (the intent is discarded on an emergency); one warm
-instance (`cloud_run_min_instances = 1`, an idle cost); Firestore for the
-ledger (ADR-029); a streaming voice stack that speaks while it thinks.
+Not started. GCP is validated by chat and phone, so it can begin. Still to be decided: the
+region, the models, and what replaces Cloud DLP and BigQuery.
 
-**Applied (ADR-041, 2026-12-16) — not yet measured on GCP:**
+## Closed since the first version
 
-- `turn_telemetry.timings_ms`: milliseconds per step (`redact`, `guard`,
-  `intent`, `faq`, `booking`, `booking.identity`, `booking.patient_lookup`,
-  `booking.write`, `mcp.<tool>`, `model.<component>`, `post_guard`). Steps
-  overlap by design (the intent runs during the guard; `model.*`, `mcp.*`
-  and `booking.*` are inside their step).
-- Minimal thinking (`thinking_config.thinking_level = MINIMAL`,
-  `GEMINI_THINKING_LEVEL`) on the Guard, intent agent and Post-Guard judge.
-  A model that rejects it is retried once without it and remembered, so a
-  config mismatch never triggers the fallback chain. The ADK FAQ composer
-  is unchanged (measure it first: `timings_ms.faq`).
-- The Post-Guard judge runs only on model-composed text (FAQ answers with
-  sources); templates still get the regex, the disclosure and the DLP
-  output redaction.
-- The Guard and the intent agent run in parallel when the intent agent is
-  model-backed (`PARALLEL_GUARD_AND_INTENT`). On an emergency the intent is
-  not awaited; its tokens may be priced after the turn (a small cost
-  under-count on emergency turns only).
-
-Not applied: `cloud_run_min_instances = 1` (an always-on cost; set it in
-`terraform.tfvars` to remove cold starts) and Firestore for the ledger.
+| Gap | How it was closed |
+| --- | --- |
+| Models retired without anyone noticing | Pinned backup and an alert (ADR-022, 030) |
+| A request to cancel booked a new visit | It goes to staff (ADR-025) |
+| Patients identified by phone number only | A patient code, with name and birth date as the backup (ADR-062, 064) |
+| Publishing a version twice duplicated its content | Fixed document ids (ADR-044) |
+| Call sessions lost when the instance changed | Firestore with a 24 h expiry (ADR-043) |
+| The app could write practice content on GCP | It only reads the index; the job writes it (ADR-044) |
+| Office hours blocked as medical advice | Clearer instructions for the last check (v20) |
+| Gemini alone decided most emergencies | The rules run first on every turn (ADR-055) |
+| Everything was asked again, even if already said | The booking uses what the caller said (ADR-051) |
+| No way to receive real calls | A limited voice service (ADR-052) |
+| The agent could read the whole patient table | It calls functions that find one patient (ADR-067) |
+| Trivy checked 1 of 133 libraries, and each image could bring others | Exact versions with hashes, and a scan of each image (ADR-068) |
+| `pip` left an old `setuptools` in the image (CVE-2025-47273) | `pip` is removed after the build (ADR-068, image v36) |
+| The name or the reason was lost when said together | Longer listening and a better reader (ADR-057, image v28) |

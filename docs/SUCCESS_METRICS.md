@@ -1,86 +1,109 @@
-# Success Metrics — production baseline vs. this build
+# Success Metrics
 
-The PRD's "Success Metrics" table is the original product's production baseline, "the
-numbers this architecture's own evals and telemetry will be measured
-against". This file says, for each one, how it is measured here, what the
-measurement can and cannot claim, and how to get the number.
+Updated 2026-12-30 · The targets come from the
+[PRD](<Healthcare AI Front Desk Orchestrator — PRD.md>)
 
-**There is no real traffic.** The service is private and has no telephony
-(PRD, Out of Scope), so every number below is either from the eval harness
-or from test calls. The point of this file is that the measurement exists
-and is honest about its limits — not that the numbers already match
-production.
+How each target of the reference case is measured in this build, and what the
+number can and cannot prove.
+
+**There is no real traffic.** Every number comes from tests: the evaluation or
+calls made by hand. This document shows that the measurement exists and is honest
+about its limits, not that the results match a real practice.
 
 ## Get the numbers
 
 ```bash
-gcloud logging read 'jsonPayload.event="turn_telemetry" OR jsonPayload.event="call_booking_milestone"' \
-    --freshness=7d --format=json > logs.json
-python -m scripts.success_metrics logs.json
+gcloud logging read 'jsonPayload.event="turn_telemetry" OR jsonPayload.event="call_booking_milestone"' --freshness=7d --format=json > logs.json
+python3 -m scripts.success_metrics logs.json
 ```
 
-`scripts/success_metrics.py` groups turns by call (`call_ref`, the hashed
-call reference — no phone numbers or caller text are read) and prints each
-metric next to its target with `meets` / `MISSES`. Turns logged before
-call sessions existed (ADR-036, before v10) have no `call_ref` and only
-count toward latency.
+The script groups the turns by call and compares each metric with its target. It
+reads no phone numbers and nothing the caller said. The result mixes chat and
+phone. To see phone calls only, add this at the start of the filter, with the two
+events in parentheses:
 
-## Metric by metric
+```
+resource.labels.service_name="healthcare-ai-front-desk-voice-dev" AND ( ... )
+```
 
-| Metric | Production baseline | Measured here | How | Status |
-| --- | --- | --- | --- | --- |
-| Answer rate | 99.3% within 4 rings / 20 s | **Not measurable** | Needs a phone line; telephony is out of scope | Post-MVP (telephony roadmap) |
-| Containment | 71% | **Proxy** | Share of calls with no emergency or budget handoff, no FAQ turn without an approved answer, and no booking attempt left uncompleted | Script; overstates (see below) |
-| Booking completion | 78% of booking-intent calls | **Partial** | Share of calls that tried to book and got a confirmation (ADR-036 milestones; also alerted on) | Script + alert; not "PMS-written, no human touch" (see below) |
-| Wrong-booking rate | 1.9% (human audit) | **Not measurable** | Needs a human audit of real bookings against a real PMS | Post-MVP |
-| Emergency escalation | 2.6% of after-hours calls, zero misses | **Partial** | Share of calls with an emergency turn; "zero misses" is enforced by E-01 at 100% in the Launch Gate | Script + Launch Gate |
-| Latency | p50 740 ms · p95 1,450 ms (bar: < 800 / < 1,500 ms) | **Yes** | `latency_ms` on every turn; p95 also alerted on | Script + alert. Measured on GCP (2026-12-16): every model turn misses the bar — dialog p50 ≈ 7.4 s, FAQ p50 ≈ 16 s (KNOWN_GAPS §16) |
-| Eval pass rate | 91.2% overall · 100% must-pass (380 scenarios, 46 must-pass) | **Yes, on a smaller set** | `python -m eval.run_evals`: 96% global, 100% on the 3 must-pass scenarios | Launch Gate in CI; 3 of 25 scenarios automated (KNOWN_GAPS §10) |
-| Cost per handled call | $0.26 avg (~$0.95 per booked appointment) | **Yes, estimated** | Each call's running `call_spent_usd`; per booked call = total spend / completed booking calls | Script; prices come from `var.model_prices_usd_per_mtok` |
+With fewer than 30 calls the percentages mean little, and the script says so.
 
-## What each partial measurement cannot claim
+## Each metric
 
-- **Containment overstates.** It only sees handoffs the app itself
-  decides: emergencies, the per-call budget, a request for a person
-  outside a booking (`route: "handoff"`), and booking dialogs that ended
-  without a confirmation (not found, ambiguous, inactive, caller exit...).
-  Cancel and reschedule handoffs (`handoff_cancel` / `handoff_reschedule`)
-  and callers who simply hang up are not counted. Real containment needs
-  the call's end state from telephony.
-- **Booking completion is "confirmation issued", not the PRD's definition.**
-  The PRD counts appointments written to the PMS with no human touch. Here
-  the caller is identified against the `patients` registry and books a
-  time from a demo calendar (ADR-038), but the confirmation comes from the
-  FakeBookingWriter on GCP (the real PMS is out of scope). So the honest
-  reading of this build's booking completion is an upper bound until PMS
-  write-back exists. The number is still useful for INC-3: a drop in it
-  is a regression, whatever its absolute level. A booking call is now
-  several turns; `booking_step` on each turn shows where calls stop
-  (identification, offers, or the write).
-- **Booking completion only sees calls the intent agent routed to
-  booking.** One that hears "I'd like a cleaning appointment" as a question
-  removes the call from both sides of the ratio (KNOWN_GAPS §3).
-- **Emergency share has no after-hours split.** The baseline is a share of
-  after-hours calls; the app has no practice hours, so the script reports
-  it over all calls. The share itself is a volume number, not a quality
-  target; the quality target ("zero misses") is the E-01 must-pass.
-- **Eval pass rate is on 3 scenarios, not 380.** The 96% global includes
-  the deliberately degraded practice in E-24; must-pass is 100% in every
-  CI run. The other 22 scenarios are inventoried, not automated
-  (KNOWN_GAPS §10).
-- **Cost is an estimate** from token counts and configured prices. Turns on
-  a model with no configured price count as $0 and the script warns. A
-  failed model call that fell back records no usage (KNOWN_GAPS §11).
-- **Sessions are per Cloud Run instance** (KNOWN_GAPS §11): a call that
-  moves to another instance counts as two calls, which inflates the call
-  count and deflates per-call cost.
+| Metric | Reference case | Can it be measured here? | How |
+| --- | --- | --- | --- |
+| Answer rate | 99.3% in 20 s | **No** | Needs real phone traffic |
+| Containment: no person needed | 71% | **Estimate** | Calls without an emergency, a handoff, an unanswered question or an unfinished booking |
+| Booking completion | 78% | **Partly** | Calls that tried to book and got a confirmation |
+| Wrong bookings | 1.9% | **No** | Needs a person to review real bookings |
+| Emergencies | 2.6% of after-hours calls, no misses | **Partly** | Share of all calls. "No misses" is checked by E-01 on every push |
+| Latency | p50 740 ms, p95 1,450 ms | **Yes** | Time of each turn |
+| Evaluations | 91.2% overall, 100% must-pass (380 scenarios, 46 must-pass) | **Yes, a smaller set** | `python -m eval.run_evals`: 3 of its scenarios and one of our own |
+| Cost per call | $0.26, or about $0.95 per booking | **Estimate** | Tokens and the prices you configure |
 
-## Where each metric is alerted on
+For latency the script compares with the PRD's quality bar (p50 under 800 ms, p95
+under 1,500 ms), not with the reference numbers.
 
-| Metric | Alert (`infra/monitoring.tf`) |
-| --- | --- |
-| Booking completion | `booking_completion_drop` — under 70% of booking calls completed over 6 h, with at least 10 calls |
-| Latency | `turn_latency_p95` — p95 over `latency_p95_alert_ms` in 5 min |
-| Cost | `turn_cost_anomaly` (per turn), `call_budget_exceeded` (per call), `turn_volume_spike` |
-| Model health | `model_fallbacks` |
-| Booking integrity (INC-1) | `booking_ledger_stuck` — any `complete_failed` or `stale_pending` ledger token in 5 min; resolved by hand (RUNBOOK §7.1) |
+## Results so far
+
+| Metric | Result | Meets the target? |
+| --- | --- | --- |
+| Must-pass evaluations | 100%: E-01, E-24, E-25 and E-26 (2026-12-30) | Yes, on 3 of the 25 reference scenarios and one of our own |
+| Latency, booking turns | p50 ≈ 7.4 s, slowest 18.6 s (first version, 14 turns) | **No** |
+| Latency, questions | p50 ≈ 16 s, p95 ≈ 25 s (first version, 17 turns) | **No** |
+| Latency, current version | 1.4–2.3 s until the reply was sent (one call, 5 turns, 2026-12-30). Too few for percentiles | **No**, in that call |
+| Containment, booking completion, cost | Not calculated: too few calls on GCP | Unknown |
+
+The evaluation also prints "global pass rate: 96%". That is made-up data of the
+E-24 scenario, which includes a practice that fails on purpose. It is not the
+quality of this agent, and it must not be compared with the 91.2%.
+
+## What each number does not say
+
+The first two points were checked with seven sample calls on the local version
+(2026-12-29).
+
+- **Containment looks better than it is.** A cancellation or a reschedule goes to
+  staff, but counts as solved without a person. A caller who hangs up after a
+  question counts as solved too.
+- **Booking completion counts every start.** A caller who hangs up, or who says
+  "no thanks, bye" at the end, counts as a failed booking.
+- **"Booked" means that a confirmation exists,** not that a real practice system
+  has the appointment: the calendar is simulated.
+- **A request to book that was taken for a question is not counted** on either
+  side. The number would not drop, even though bookings are being lost.
+- **Emergencies are a share of all calls.** The app does not know the practice's
+  hours, so it cannot separate after-hours calls. This is a volume, not a target.
+- **Latency is the time inside the app.** On the phone the caller also waits for
+  speech recognition, the voice and, in `gather` mode, the pauses between
+  requests.
+- **Cost covers the models only.** It leaves out Twilio, Cloud Run, Cloud DLP,
+  search and storage. A model without a price counts as $0, and the script warns
+  about it. A failed attempt is not counted.
+
+## Alerts
+
+They watch the main service, not the voice service. All thresholds can be changed
+in `terraform.tfvars`.
+
+| What | Fires when | Alert in `infra/modules/gcp/monitoring.tf` |
+| --- | --- | --- |
+| Booking completion | Under 70% in 6 h, with 10 calls or more | `booking_completion_drop` |
+| Latency | p95 over 1,500 ms in 5 min | `turn_latency_p95` |
+| Cost per turn | p95 over $0.01 in 5 min | `turn_cost_anomaly` |
+| Cost or length of a call | A call passes $0.50 or 60 turns | `call_budget_exceeded` |
+| Volume | More than 200 turns in 5 min | `turn_volume_spike` |
+| Models | More than 3 fallbacks in 5 min | `model_fallbacks` |
+| Stuck booking | Any stuck token | `booking_ledger_stuck` ([what to do](RUNBOOK.md#9-a-stuck-booking)) |
+
+The latency alert uses the target, which is not met today, so it can fire in
+normal use.
+
+## To measure this properly
+
+1. Calculate latency again on the current version, with 30 turns or more.
+2. Count cancellations and reschedules as handoffs in the script.
+3. Automate more of the 22 remaining scenarios.
+4. With a real practice system: review a sample of bookings by hand.
+5. With real phone traffic: use Twilio's call records for the answer rate and the
+   callers who hang up.

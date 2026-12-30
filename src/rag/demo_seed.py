@@ -2,11 +2,11 @@
 Local demo: load the repository's approved content into the in-memory
 Practice Brain at startup, so `docker run` (or `uvicorn`) on anyone's
 machine answers practice questions right away, with no GCP and no manual
-ingest step (README, "Try it on your machine").
+ingest step (README, "Try it locally").
 
-Only with SEED_DEMO_CONTENT=true and never on GCP: there the weekly ingest
-job is the only path into the real Practice Brain (ADR-035), and the app
-has no access to the bucket.
+Only with SEED_DEMO_CONTENT=true and never on GCP: there the weekly
+ingest job is the only path into the real Practice Brain (ADR-035), and
+the app has no access to the bucket.
 """
 
 from __future__ import annotations
@@ -23,8 +23,9 @@ logger = logging.getLogger("healthcare_ai_front_desk.demo_seed")
 def seed_demo_content(
     embedder: Embedder, writer: PracticeBrainWriter, source: LocalContentSource | None = None
 ) -> list[tuple[str, str]]:
-    """Ingests and activates the latest approved version of every practice
-    in content/approved/. Returns the (practice_id, version_id) seeded."""
+    """Ingests and activates the latest approved version of every
+    practice in content/approved/. Returns the (practice_id, version_id)
+    seeded."""
     source = source or LocalContentSource()
     seeded = []
     for practice_id, version_id in select_versions(source.list_names()):
@@ -39,5 +40,8 @@ def seed_demo_content(
         )
         promote_version(practice_id, version_id, writer)
         seeded.append((practice_id, version_id))
-    logger.info("demo content seeded", extra={"fields": {"event": "demo_content_seeded", "versions": len(seeded)}})
+    logger.info(
+        "demo content seeded",
+        extra={"fields": {"event": "demo_content_seeded", "versions": len(seeded)}},
+    )
     return seeded

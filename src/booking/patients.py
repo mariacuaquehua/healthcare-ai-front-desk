@@ -1,29 +1,25 @@
 """
-Patient registry lookup (ADR-038): who is calling, and are they a patient?
+Patient registry lookup: who is calling, and are they a patient?
 
-Before booking, the caller is identified by full name + date of birth —
-the standard front-desk check, and the fields Open Dental's patient search
-uses. The origin phone number is NOT the identity any more: two patients
-who share a phone (a parent booking for a child) stay two patients.
+Before booking, the caller is identified by their patient code, 8 random
+digits given by staff (ADR-062). Whoever does not have it is looked up
+by full name and birth date (ADR-064). The phone number is NOT the
+identity: two patients who share a phone stay two patients.
 
 Design rules:
 
-- **Never through a model, never in a log.** Cloud DLP strips names and
-  dates of birth before any model sees the turn, so the booking dialog
-  (src/booking/dialog.py) reads them from the raw caller text, looks the
-  patient up here and then forgets them. Only `patient_id` stays in the
-  call session.
-- **The registry stores a hash, not the name or the date of birth.**
-  `identity_hash` = SHA-256 of practice + normalized first name + normalized
-  last name + date of birth. A lookup compares hashes, so the BigQuery table
-  holds no name and no birth date — only patient_id, status and the hash. Known limit (KNOWN_GAPS §2): name +
-  birth date is a small search space, so the hash resists a casual reader,
-  not a determined attacker with table access; a keyed hash (HMAC with a
-  Secret Manager key) is the post-MVP fix.
-- **The agent never registers anyone.** A caller with no record is handed to
-  staff (product decision: new patients are registered by a person).
-  Records come from the practice: `scripts/patient_record.py` prints the
-  INSERT for one patient.
+- **The registry holds no name and no birth date.** Only an opaque
+  `patient_id` (UUID), the code, the status and `identity_hash` =
+  SHA-256 of practice + normalized name + birth date, used only as the
+  backup. Known limit: name + birth date is a small search space, so
+  the hash resists a casual reader, not a determined attacker with
+  access to the table.
+- **Never in a log, a checkpoint or a model.** The code, the name and
+  the birth date are used for the lookup and then forgotten. Only
+  `patient_id` stays in the call.
+- **The agent never registers anyone.** A caller without a record, or
+  without their code, is handed to staff. `scripts/patient_record.py`
+  makes the code and prints the statement for one patient.
 """
 
 from __future__ import annotations
@@ -37,14 +33,21 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Protocol
 
+from src.booking.patient_code import new_patient_code
+from src.google_sdk import bigquery
+
 PatientStatus = str  # "active" | "inactive"
 
 
 @dataclass(frozen=True)
 class Patient:
-    # Minimum necessary: an opaque id and whether the record may book. No
-    # name is stored or returned, so none can reach a response (which the
-    # Post-Guard model also reviews) or a log.
+    """A registry record, without personal data."""
+
+    # Minimum necessary: an opaque id and whether the record may book.
+    # The id is a UUID, one per person: two people with one id would
+    # share their bookings. No name is stored or returned, so none can
+    # reach a response (which the Post-Guard model also reviews) or a
+    # log.
     patient_id: str
     status: PatientStatus
 
@@ -62,8 +65,9 @@ def normalize_name(text: str) -> str:
 def split_full_name(full_name: str) -> tuple[str, str] | None:
     """First token = first name, the rest = last name(s), so a double
     surname ("Ana Lopez Garcia") is kept whole. None with fewer than two
-    words. Limit (KNOWN_GAPS §2): a caller who adds a middle name the record
-    does not have will not match; the dialog offers one retry, then staff."""
+    words. Limit: a caller who adds a middle name the
+    record does not have will not match; the dialog offers one retry,
+    then staff."""
     tokens = normalize_name(full_name).split()
     if len(tokens) < 2:
         return None
@@ -71,91 +75,135 @@ def split_full_name(full_name: str) -> tuple[str, str] | None:
 
 
 def identity_hash(practice_id: str, first_name: str, last_name: str, date_of_birth: date) -> str:
-    material = f"{practice_id}|{normalize_name(first_name)}|{normalize_name(last_name)}|{date_of_birth.isoformat()}"
+    """Hash a practice's patient by name and birth date."""
+    material = (
+        f"{practice_id}|{normalize_name(first_name)}|{normalize_name(last_name)}"
+        f"|{date_of_birth.isoformat()}"
+    )
     return hashlib.sha256(material.encode()).hexdigest()
 
 
 class PatientDirectory(Protocol):
-    def find(self, practice_id: str, first_name: str, last_name: str, date_of_birth: date) -> list[Patient]:
-        """Every record that matches. The dialog books only on exactly one:
-        zero = not a patient (staff), two or more = ambiguous (staff)."""
+    """Finds patients by their code or, without it, by who they are."""
+
+    def find(self, practice_id: str, patient_code: str) -> list[Patient]:
+        """Every record that matches. The dialog books only on exactly
+        one: two or more = ambiguous (staff)."""
+        ...
+
+    def find_by_identity(
+        self, practice_id: str, first_name: str, last_name: str, date_of_birth: date
+    ) -> list[Patient]:
+        """Every record with this name and birth date, with the same
+        rule."""
         ...
 
 
 class InMemoryPatientDirectory:
-    """Fake: used locally and in tests. Seeded with fictional demo patients
-    (see DEMO_PATIENTS) so the simulator can book end to end."""
+    """Fake: used locally and in tests. Seeded with fictional demo
+    patients (see DEMO_PATIENTS) so the simulator can book end to
+    end."""
 
     def __init__(self) -> None:
-        self._by_hash: dict[tuple[str, str], list[Patient]] = {}
+        # (practice, code) and (practice, identity hash) -> records.
+        self._records: dict[tuple[str, str], list[Patient]] = {}
         self._lock = threading.Lock()
 
     def add(
         self,
         practice_id: str,
-        first_name: str,
-        last_name: str,
-        date_of_birth: date,
+        patient_code: str | None = None,
         status: PatientStatus = "active",
         patient_id: str | None = None,
+        identity: tuple[str, str, date] | None = None,
     ) -> Patient:
-        patient = Patient(patient_id=patient_id or f"pat-{uuid.uuid4().hex[:12]}", status=status)
-        key = (practice_id, identity_hash(practice_id, first_name, last_name, date_of_birth))
+        """Register a fictional patient. `identity`: first name, last
+        name and birth date."""
+        patient = Patient(patient_id=patient_id or str(uuid.uuid4()), status=status)
+        keys = [patient_code or new_patient_code()]
+        if identity is not None:
+            keys.append(identity_hash(practice_id, *identity))
         with self._lock:
-            self._by_hash.setdefault(key, []).append(patient)
+            for key in keys:
+                self._records.setdefault((practice_id, key), []).append(patient)
         return patient
 
-    def find(self, practice_id: str, first_name: str, last_name: str, date_of_birth: date) -> list[Patient]:
-        key = (practice_id, identity_hash(practice_id, first_name, last_name, date_of_birth))
+    def find(self, practice_id: str, patient_code: str) -> list[Patient]:
+        """Return every record that matches."""
         with self._lock:
-            return list(self._by_hash.get(key, []))
+            return list(self._records.get((practice_id, patient_code), []))
+
+    def find_by_identity(
+        self, practice_id: str, first_name: str, last_name: str, date_of_birth: date
+    ) -> list[Patient]:
+        """Return every record that matches."""
+        return self.find(
+            practice_id, identity_hash(practice_id, first_name, last_name, date_of_birth)
+        )
 
 
 class BigQueryPatientDirectory:
-    """Real: the `patients` table (infra/bigquery.tf). Parameterized query on
-    the identity hash; the raw name and birth date never leave the process."""
+    """Real: two functions over the `patients` table
+    (infra/modules/gcp/patient_lookup.tf), with parameters. Each finds
+    one patient; the app's identity cannot read the table (ADR-067). The
+    name and birth date never leave the process."""
 
     def __init__(self, project_id: str, dataset: str, client=None) -> None:
         if client is None:
-            from google.cloud import bigquery  # deferred import, same as consent.py
-
             client = bigquery.Client(project=project_id)
         self._client = client
-        self._table_fqn = f"{project_id}.{dataset}.patients"
+        self._functions = f"{project_id}.{dataset}"
 
-    def find(self, practice_id: str, first_name: str, last_name: str, date_of_birth: date) -> list[Patient]:
-        from google.cloud import bigquery
+    def find(self, practice_id: str, patient_code: str) -> list[Patient]:
+        """Return every record that matches."""
+        return self._call("find_patient_by_code", practice_id, patient_code)
 
-        query = f"""
-        SELECT patient_id, status
-        FROM `{self._table_fqn}`
-        WHERE practice_id = @practice_id AND identity_hash = @identity_hash
-        LIMIT 5
-        """
+    def find_by_identity(
+        self, practice_id: str, first_name: str, last_name: str, date_of_birth: date
+    ) -> list[Patient]:
+        """Return every record that matches."""
+        hashed = identity_hash(practice_id, first_name, last_name, date_of_birth)
+        return self._call("find_patient_by_identity", practice_id, hashed)
+
+    def _call(self, function: str, practice_id: str, value: str) -> list[Patient]:
+        # Fixed names; the values go as parameters.
+        query = (
+            f"SELECT patient_id, status FROM `{self._functions}.{function}`"  # nosec B608
+            "(@practice_id, @value)"
+        )
         job_config = bigquery.QueryJobConfig(
             query_parameters=[
                 bigquery.ScalarQueryParameter("practice_id", "STRING", practice_id),
-                bigquery.ScalarQueryParameter(
-                    "identity_hash", "STRING", identity_hash(practice_id, first_name, last_name, date_of_birth)
-                ),
+                bigquery.ScalarQueryParameter("value", "STRING", value),
             ]
         )
         rows = self._client.query(query, job_config=job_config).result()
         return [Patient(patient_id=r.patient_id, status=r.status) for r in rows]
 
 
-# Fictional demo patients for local runs and the simulator. Not real people.
+# Fictional demo patients for local runs and the simulator: code,
+# status, id, and who they are. Not real people.
 DEMO_PRACTICE_ID = "demo-practice"
-DEMO_PATIENTS: list[tuple[str, str, date, PatientStatus, str]] = [
-    ("Ana", "Lopez", date(1990, 3, 14), "active", "pat-demo-ana"),
-    ("Ben", "Carter", date(1985, 7, 2), "inactive", "pat-demo-ben"),
+DEMO_PATIENTS: list[tuple[str, PatientStatus, str, tuple[str, str, date]]] = [
+    (
+        "40718263",
+        "active",
+        "5c1f0c0e-6d0b-4b7e-9a53-2f4f1f0a7d11",
+        ("Ana", "Lopez", date(1990, 3, 14)),
+    ),
+    (
+        "59302817",
+        "inactive",
+        "b8a7e3d2-91c4-4f36-8e0d-7c65d1b9e422",
+        ("Ben", "Carter", date(1985, 7, 2)),
+    ),
 ]
 
 
 def _seeded_demo_directory() -> InMemoryPatientDirectory:
     directory = InMemoryPatientDirectory()
-    for first, last, dob, status, patient_id in DEMO_PATIENTS:
-        directory.add(DEMO_PRACTICE_ID, first, last, dob, status=status, patient_id=patient_id)
+    for code, status, patient_id, identity in DEMO_PATIENTS:
+        directory.add(DEMO_PRACTICE_ID, code, status, patient_id, identity)
     return directory
 
 
@@ -164,15 +212,18 @@ _demo_directory = _seeded_demo_directory()
 
 def get_patient_directory(settings) -> PatientDirectory:
     """Factory: BigQuery when a project is configured (same
-    is_configured_for_gcp pattern as the consent gate), otherwise the shared
-    in-memory directory with the demo patients."""
+    is_configured_for_gcp pattern as the consent gate), otherwise the
+    shared in-memory directory with the demo patients."""
     if settings.is_configured_for_gcp:
-        return BigQueryPatientDirectory(project_id=settings.gcp_project_id, dataset=settings.bq_dataset)
+        return BigQueryPatientDirectory(
+            project_id=settings.gcp_project_id, dataset=settings.patient_lookup_dataset
+        )
     return _demo_directory
 
 
 def demo_directory() -> InMemoryPatientDirectory:
-    """The shared in-memory directory, looked up at call time (tests reset it)."""
+    """The shared in-memory directory, looked up at call time (tests
+    reset it)."""
     return _demo_directory
 
 

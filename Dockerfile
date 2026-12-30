@@ -10,8 +10,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Exact versions, and each file must match its hash (ADR-068). The test
+# tools are in that list for CI; the image doesn't need them, nor pip,
+# which carries an old copy of setuptools (CVE-2025-47273).
+RUN python -m pip install --no-cache-dir pip==26.3.1 \
+    && python -m pip install --no-cache-dir --require-hashes -r requirements.txt \
+    && python -m pip uninstall -y pytest iniconfig pluggy pip
 
+COPY front_desk_agent/ ./front_desk_agent/
 COPY src/ ./src/
 # Approved demo content, for `docker run` on anyone's machine (README, "Try
 # it on your machine"). On GCP the app never reads it: the ingest job reads

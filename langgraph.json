@@ -1,0 +1,8 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "front_desk": "./front_desk_agent/studio.py:make_graph"
+  },
+  "env": ".env",
+  "python_version": "3.12"
+}

@@ -1,4 +1,4 @@
-"""docs/SUCCESS_METRICS.md: the PRD's success metrics computed from logs."""
+"""The PRD's success metrics (docs/SUCCESS_METRICS.md), from logs."""
 
 import json
 import logging
@@ -12,8 +12,13 @@ from tests.booking_helpers import book_through_dialog
 
 def _turn(ref, route, latency=500.0, spent=0.01, sources=1):
     return {
-        "event": "turn_telemetry", "call_ref": ref, "route": route, "latency_ms": latency,
-        "call_spent_usd": spent, "sources_count": sources, "unpriced_models": [],
+        "event": "turn_telemetry",
+        "call_ref": ref,
+        "route": route,
+        "latency_ms": latency,
+        "call_spent_usd": spent,
+        "sources_count": sources,
+        "unpriced_models": [],
     }
 
 
@@ -22,11 +27,13 @@ def _milestone(ref, milestone):
 
 
 def test_metrics_per_call():
+    """Success metrics are computed per call, not per turn."""
     entries = [
         # c1: FAQ answered from content -> contained
         _turn("c1", "faq", latency=400, spent=0.01),
         _turn("c1", "faq", latency=600, spent=0.02),
-        # c2: two tries, then booked -> contained, one completed booking call
+        # c2: two tries, then booked -> contained, one completed booking
+        # call
         _turn("c2", "booking", latency=2000, spent=0.03),
         _milestone("c2", "attempted"),
         _turn("c2", "booking", latency=2500, spent=0.05),
@@ -51,12 +58,14 @@ def test_metrics_per_call():
 
 
 def test_no_data_is_reported_as_no_data():
+    """Without data the report says so instead of showing zeros."""
     m = compute([])
     assert m.calls == 0 and m.containment is None and m.latency_p95_ms is None
     assert "n/a (no data)" in render(m)
 
 
 def test_reads_gcloud_json_and_json_lines(tmp_path):
+    """Both the gcloud export and local JSON lines can be read."""
     entries = [_turn("c1", "faq"), _milestone("c1", "attempted"), {"event": "something_else"}]
     gcloud = tmp_path / "gcloud.json"
     gcloud.write_text(json.dumps([{"jsonPayload": e, "severity": "INFO"} for e in entries]))
@@ -66,6 +75,7 @@ def test_reads_gcloud_json_and_json_lines(tmp_path):
 
 
 def test_render_flags_misses_and_unpriced(capsys, tmp_path):
+    """The report warns of missed targets, no prices and few calls."""
     slow = dict(_turn("c1", "booking", latency=3000), unpriced_models=["gemini-x"])
     path = tmp_path / "logs.jsonl"
     path.write_text(json.dumps(slow))
@@ -75,7 +85,8 @@ def test_render_flags_misses_and_unpriced(capsys, tmp_path):
 
 
 def test_app_telemetry_feeds_the_script(caplog):
-    """End to end: the fields the script reads are the ones the app logs."""
+    """End to end: the fields the script reads are the ones the app
+    logs."""
     client = TestClient(app_main.app)
     with caplog.at_level(logging.INFO, logger="healthcare_ai_front_desk"):
         book_through_dialog(client, call_id="CA-metrics-e2e", phone="+15550707070")

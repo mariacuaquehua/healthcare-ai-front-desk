@@ -1,18 +1,20 @@
 """
-Phase 4 — Practice Brain pipeline: ingestion, version promotion, and vector
-search.
+Phase 4 — Practice Brain pipeline: ingestion, version promotion, and
+vector search.
 
-Same Fake/Real pattern as the rest of src/guards/ and src/rag/embedder.py:
-`PracticeBrainWriter` is the interface; `InMemoryPracticeBrainWriter` (no
-network, used in tests and in the validation endpoint) and
-`BigQueryPracticeBrainWriter` (real, against the `practice_brain_embeddings`
-table in infra/bigquery.tf) implement it.
+Same Fake/Real pattern as the rest of src/guards/ and
+src/rag/embedder.py: `PracticeBrainWriter` is the interface;
+`InMemoryPracticeBrainWriter` (no network, used in tests and local runs)
+implements it here. On GCP it is Vertex AI Search
+(`VertexSearchKnowledgeBase`,
+front_desk_agent/utils/providers/gcp_adapter.py), which replaced
+BigQuery Vector Search. Answers read either one through `KnowledgeBase`.
 
-Versioning (from the blueprint): every chunk is written with `practice_id` +
-`version_id` and `is_active=False`. `promote_version()` activates the new
-version and deactivates the others for the same practice_id in a single
-operation — rollback is simply promoting the previous version again, never
-deleting rows.
+Versioning (from the blueprint): every chunk is written with
+`practice_id` + `version_id` and `is_active=False`. `promote_version()`
+activates the new version and deactivates the others for the same
+practice_id in a single operation — rollback is simply promoting the
+previous version again, never deleting rows.
 """
 
 from __future__ import annotations
@@ -31,6 +33,8 @@ logger = logging.getLogger("healthcare_ai_front_desk.rag")
 
 @dataclass(frozen=True)
 class PracticeBrainRow:
+    """One chunk of one version, ready to store."""
+
     chunk_id: str
     practice_id: str
     version_id: str
@@ -46,6 +50,8 @@ class PracticeBrainRow:
 
 @dataclass(frozen=True)
 class SearchHit:
+    """One chunk that matched a question."""
+
     chunk_id: str
     chunk_text: str
     source_uri: str
@@ -53,10 +59,27 @@ class SearchHit:
 
 
 class PracticeBrainWriter(Protocol):
-    def write_rows(self, rows: list[PracticeBrainRow]) -> None: ...
-    def set_active_version(self, practice_id: str, version_id: str) -> None: ...
-    def search(self, practice_id: str, query_embedding: list[float], top_k: int) -> list[SearchHit]: ...
-    def version_states(self) -> dict[tuple[str, str], bool]: ...
+    """Stores versions and says which one is live."""
+
+    def write_rows(self, rows: list[PracticeBrainRow]) -> None:
+        """Store a version's chunks, not live yet."""
+        ...
+
+    def set_active_version(self, practice_id: str, version_id: str) -> None:
+        """Make one version the only live one."""
+        ...
+
+    def version_states(self) -> dict[tuple[str, str], bool]:
+        """Return which stored versions are live."""
+        ...
+
+
+class KnowledgeBase(Protocol):
+    """Search over the ACTIVE approved content of one practice."""
+
+    def retrieve(self, practice_id: str, query_text: str, top_k: int) -> list[SearchHit]:
+        """The best matching passages, best first; empty if none."""
+        ...
 
 
 def _cosine_distance(a: list[float], b: list[float]) -> float:
@@ -72,23 +95,30 @@ def _cosine_distance(a: list[float], b: list[float]) -> float:
 class InMemoryPracticeBrainWriter:
     """Keeps rows in an in-process dictionary — lost on restart, and not
     shared across Cloud Run instances. Only for tests and this phase's
-    validation endpoint; never for production (see
-    BigQueryPracticeBrainWriter)."""
+    local runs; never for production."""
 
     _rows: list[PracticeBrainRow] = field(default_factory=list)
 
     def write_rows(self, rows: list[PracticeBrainRow]) -> None:
+        """Add the chunks to memory."""
         self._rows.extend(rows)
 
     def set_active_version(self, practice_id: str, version_id: str) -> None:
+        """Make one version the only live one."""
         updated = []
         for row in self._rows:
             if row.practice_id == practice_id:
-                row = PracticeBrainRow(**{**row.__dict__, "is_active": row.version_id == version_id})
+                row = PracticeBrainRow(**{
+                    **row.__dict__,
+                    "is_active": row.version_id == version_id,
+                })
             updated.append(row)
         self._rows = updated
 
-    def search(self, practice_id: str, query_embedding: list[float], top_k: int) -> list[SearchHit]:
+    def search(
+        self, practice_id: str, query_embedding: list[float], top_k: int
+    ) -> list[SearchHit]:
+        """Return the live chunks closest to the vector."""
         candidates = [r for r in self._rows if r.practice_id == practice_id and r.is_active]
         scored = sorted(
             (
@@ -105,7 +135,8 @@ class InMemoryPracticeBrainWriter:
         return scored[:top_k]
 
     def version_states(self) -> dict[tuple[str, str], bool]:
-        """{(practice_id, version_id): is_active} for every ingested version."""
+        """{(practice_id, version_id): is_active} for every ingested
+        version."""
         states: dict[tuple[str, str], bool] = {}
         for r in self._rows:
             key = (r.practice_id, r.version_id)
@@ -113,112 +144,24 @@ class InMemoryPracticeBrainWriter:
         return states
 
 
-class BigQueryPracticeBrainWriter:
-    """Writes to / queries the real `practice_brain_embeddings` table
-    (infra/bigquery.tf). Uses `VECTOR_SEARCH` with a `practice_id` +
-    `is_active` pre-filter in a BigQuery subquery — see
-    `build_vector_search_sql()` for the generated SQL."""
+class EmbeddingKnowledgeBase:
+    """KnowledgeBase over a store that is searched by vector: embeds the
+    question first."""
 
-    def __init__(self, project_id: str, dataset: str) -> None:
-        from google.cloud import bigquery  # deferred import: not required if this class is unused
+    def __init__(self, embedder: Embedder, store: InMemoryPracticeBrainWriter) -> None:
+        self._embedder = embedder
+        self._store = store
 
-        self._client = bigquery.Client(project=project_id)
-        self._table_fqn = f"{project_id}.{dataset}.practice_brain_embeddings"
-
-    def write_rows(self, rows: list[PracticeBrainRow]) -> None:
-        """Writes with a load job, NOT with streaming (insert_rows_json).
-
-        Rows inserted by streaming sit in the streaming buffer for ~30-90
-        min, and BigQuery rejects any UPDATE that touches them — which broke
-        promote_version() right after every ingestion ("would affect rows in
-        the streaming buffer"). A load job writes straight to the table's
-        storage, so set_active_version() works immediately. Bonus: load jobs
-        have no ingestion cost; streaming does.
-        """
-        from google.cloud import bigquery
-
-        payload = [row.__dict__ for row in rows]
-        table = self._client.get_table(self._table_fqn)  # real schema from infra/bigquery.tf, no autodetect
-        job_config = bigquery.LoadJobConfig(
-            schema=table.schema,
-            write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
-        )
-        job = self._client.load_table_from_json(payload, self._table_fqn, job_config=job_config)
-        job.result()  # raises an exception with the details if the load job fails
-
-    def set_active_version(self, practice_id: str, version_id: str) -> None:
-        query = f"""
-        UPDATE `{self._table_fqn}`
-        SET is_active = (version_id = @version_id)
-        WHERE practice_id = @practice_id
-        """
-        from google.cloud import bigquery
-
-        job_config = bigquery.QueryJobConfig(
-            query_parameters=[
-                bigquery.ScalarQueryParameter("version_id", "STRING", version_id),
-                bigquery.ScalarQueryParameter("practice_id", "STRING", practice_id),
-            ]
-        )
-        self._client.query(query, job_config=job_config).result()
-
-    def search(self, practice_id: str, query_embedding: list[float], top_k: int) -> list[SearchHit]:
-        from google.cloud import bigquery
-
-        sql = build_vector_search_sql(self._table_fqn)
-        job_config = bigquery.QueryJobConfig(
-            query_parameters=[
-                bigquery.ScalarQueryParameter("practice_id", "STRING", practice_id),
-                bigquery.ArrayQueryParameter("query_embedding", "FLOAT64", query_embedding),
-                bigquery.ScalarQueryParameter("top_k", "INT64", top_k),
-            ]
-        )
-        rows = self._client.query(sql, job_config=job_config).result()
-        return [
-            SearchHit(chunk_id=r.chunk_id, chunk_text=r.chunk_text, source_uri=r.source_uri, distance=r.distance)
-            for r in rows
-        ]
-
-    def version_states(self) -> dict[tuple[str, str], bool]:
-        """{(practice_id, version_id): is_active} for every version already
-        written — the ingest job's guard against appending a version twice,
-        and how it knows what is live. Scans three small columns, not the
-        embeddings."""
-        rows = self._client.query(
-            f"SELECT practice_id, version_id, LOGICAL_OR(is_active) AS is_active "
-            f"FROM `{self._table_fqn}` GROUP BY practice_id, version_id"
-        ).result()
-        return {(r.practice_id, r.version_id): bool(r.is_active) for r in rows}
+    def retrieve(self, practice_id: str, query_text: str, top_k: int) -> list[SearchHit]:
+        """Embed the question and search with it."""
+        [query_embedding] = self._embedder.embed([query_text])
+        return self._store.search(practice_id, query_embedding, top_k)
 
 
-def build_vector_search_sql(table_fqn: str) -> str:
-    """VECTOR_SEARCH SQL with a pre-filter (practice_id + is_active) on the
-    base table, so it never compares against deactivated versions or other
-    practices. Without a `CREATE VECTOR INDEX` (see `vector_index_ddl()`),
-    BigQuery does brute force — acceptable at portfolio volume; the index is
-    only worth it with a much larger document catalog."""
-    return f"""
-    SELECT base.chunk_id, base.chunk_text, base.source_uri, distance
-    FROM VECTOR_SEARCH(
-        (SELECT * FROM `{table_fqn}` WHERE practice_id = @practice_id AND is_active = TRUE),
-        'embedding',
-        (SELECT @query_embedding AS embedding),
-        top_k => @top_k,
-        distance_type => 'COSINE'
-    )
-    ORDER BY distance ASC
-    """
-
-
-def vector_index_ddl(table_fqn: str, index_name: str = "practice_brain_embedding_idx") -> str:
-    """DDL pending from infra/README.md: run through the Python SDK (not
-    Terraform, which does not support CREATE VECTOR INDEX), and only worth it
-    once the table has a real volume of rows."""
-    return f"""
-    CREATE OR REPLACE VECTOR INDEX {index_name}
-    ON `{table_fqn}`(embedding)
-    OPTIONS(distance_type='COSINE', index_type='IVF')
-    """
+def as_knowledge_base(embedder: Embedder, writer) -> KnowledgeBase:
+    """The store itself when it searches by text, otherwise with
+    `embedder`."""
+    return writer if hasattr(writer, "retrieve") else EmbeddingKnowledgeBase(embedder, writer)
 
 
 def ingest_document(
@@ -231,13 +174,16 @@ def ingest_document(
     writer: PracticeBrainWriter,
     embedding_model: str = "text-embedding-005",
 ) -> list[PracticeBrainRow]:
-    """Chunking → embeddings → write, with is_active=False (promotion is a
-    separate, explicit step — see `promote_version`)."""
+    """Chunking → embeddings → write, with is_active=False (promotion is
+    a separate, explicit step — see `promote_version`)."""
     chunks = chunk_text(document_text)
     if not chunks:
         return []
 
-    vectors = embedder.embed([c.text for c in chunks])
+    if getattr(writer, "needs_embeddings", True):
+        vectors = embedder.embed([c.text for c in chunks])
+    else:
+        vectors, embedding_model = [[] for _ in chunks], "managed"
     now = datetime.now(timezone.utc).isoformat()
     rows = [
         PracticeBrainRow(
@@ -256,26 +202,14 @@ def ingest_document(
         for chunk, vector in zip(chunks, vectors)
     ]
     writer.write_rows(rows)
-    logger.info("Ingested %d chunks for practice_id=%s version_id=%s", len(rows), practice_id, version_id)
+    logger.info(
+        "Ingested %d chunks for practice_id=%s version_id=%s", len(rows), practice_id, version_id
+    )
     return rows
 
 
 def promote_version(practice_id: str, version_id: str, writer: PracticeBrainWriter) -> None:
-    """Activates `version_id` and deactivates every other version of the same
-    `practice_id`. Rollback is calling this again with the previous version —
-    a row is never deleted."""
+    """Activates `version_id` and deactivates every other version of the
+    same `practice_id`. Rollback is calling this again with the previous
+    version — a row is never deleted."""
     writer.set_active_version(practice_id, version_id)
-
-
-_demo_writer = InMemoryPracticeBrainWriter()
-
-
-def get_writer(settings) -> PracticeBrainWriter:
-    """Factory: real only if a project_id is configured; in every other case,
-    an InMemoryPracticeBrainWriter SHARED at module level — so the validation
-    endpoint can ingest in one call and search in the next, within the same
-    process. (Unlike get_redactor() and get_guard(), which need no state
-    between calls, this factory must keep it for the demo to make sense.)"""
-    if settings.is_configured_for_gcp:
-        return BigQueryPracticeBrainWriter(project_id=settings.gcp_project_id, dataset=settings.bq_dataset)
-    return _demo_writer

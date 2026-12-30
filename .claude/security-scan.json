@@ -1,0 +1,2 @@
+{"ruff": true,
+  "bandit": true, "opengrep": true}

@@ -1,19 +1,19 @@
 """
 Phase 4 tests. They run entirely against `FakeEmbedder` and
 `InMemoryPracticeBrainWriter` — no GCP credentials, network, or
-google-genai / google-cloud-bigquery packages required (their imports live
-inside the real classes' `__init__`, never at module level).
+google-genai / google-cloud-bigquery packages required (their imports
+live inside the real classes' `__init__`, never at module level).
 """
 
 from fastapi.testclient import TestClient
 
+from front_desk_agent.config import get_writer
 from src.app.config import get_settings
 from src.app.main import app
 from src.rag.chunker import chunk_text
 from src.rag.embedder import EMBEDDING_DIM, FakeEmbedder
 from src.rag.practice_brain import (
     InMemoryPracticeBrainWriter,
-    get_writer,
     ingest_document,
     promote_version,
 )
@@ -22,20 +22,24 @@ client = TestClient(app)
 
 
 def test_chunk_text_respects_overlap():
+    """Consecutive chunks share the configured overlap."""
     text = " ".join(f"word{i}" for i in range(1000))
     chunks = chunk_text(text, chunk_size_tokens=512, overlap_tokens=50)
     assert len(chunks) >= 2
-    # the end of the first chunk and the start of the second must overlap
+    # the end of the first chunk and the start of the second must
+    # overlap
     first_tail = chunks[0].text.split()[-50:]
     second_head = chunks[1].text.split()[:50]
     assert first_tail == second_head
 
 
 def test_chunk_text_empty_input_returns_no_chunks():
+    """Empty text produces no chunks."""
     assert chunk_text("") == []
 
 
 def test_fake_embedder_is_deterministic_and_right_dimension():
+    """The offline embedder is repeatable and has the right size."""
     embedder = FakeEmbedder()
     v1 = embedder.embed(["hello world"])[0]
     v2 = embedder.embed(["hello world"])[0]
@@ -44,6 +48,7 @@ def test_fake_embedder_is_deterministic_and_right_dimension():
 
 
 def test_ingest_then_promote_then_query_roundtrip():
+    """Content that is ingested and promoted can be searched."""
     writer = InMemoryPracticeBrainWriter()
     embedder = FakeEmbedder()
 
@@ -68,6 +73,7 @@ def test_ingest_then_promote_then_query_roundtrip():
 
 
 def test_get_writer_falls_back_to_in_memory_without_project_id(monkeypatch):
+    """Without a GCP project, content is kept in memory."""
     monkeypatch.delenv("GCP_PROJECT_ID", raising=False)
     get_settings.cache_clear()
 
@@ -76,6 +82,7 @@ def test_get_writer_falls_back_to_in_memory_without_project_id(monkeypatch):
 
 
 def test_ingest_query_promote_endpoints_roundtrip(monkeypatch):
+    """The ingest, promote and query endpoints work together."""
     monkeypatch.delenv("GCP_PROJECT_ID", raising=False)
     get_settings.cache_clear()
 
@@ -99,7 +106,11 @@ def test_ingest_query_promote_endpoints_roundtrip(monkeypatch):
 
     query_response = client.post(
         "/rag/query",
-        json={"practice_id": "practice-e2e", "query_text": "which insurance do you accept?", "top_k": 1},
+        json={
+            "practice_id": "practice-e2e",
+            "query_text": "which insurance do you accept?",
+            "top_k": 1,
+        },
     )
     assert query_response.status_code == 200
     body = query_response.json()
